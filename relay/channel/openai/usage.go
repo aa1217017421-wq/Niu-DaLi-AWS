@@ -48,6 +48,17 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
 			}
 		}
 	}
+
+	// Kimi's native Chat response includes Claude-named cache TTL counters,
+	// but prompt_tokens still includes cache reads and writes. Record the
+	// actual dialect so those counters cannot trigger legacy Claude billing.
+	if info.ChannelType == constant.ChannelTypeSub2API &&
+		(dto.IsKimiK31Model(info.UpstreamModelName) || dto.IsKimiK31Model(info.OriginModelName)) &&
+		(usage.PromptTokensDetails.CachedTokens > 0 || usage.PromptTokensDetails.CacheCreationTokensTotal() > 0 ||
+			usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0) &&
+		usage.UsageSemantic == "" && usage.UsageSource == "" && usage.BillingUsage == nil {
+		usage.BillingUsage = dto.NewOpenAIChatBillingUsage(usage)
+	}
 }
 
 func extractCachedTokensFromBody(body []byte) (int, bool) {

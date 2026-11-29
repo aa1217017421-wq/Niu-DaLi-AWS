@@ -27,13 +27,12 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	p := float64(usage.PromptTokens)
 	c := float64(usage.CompletionTokens)
 	cr := float64(usage.PromptTokensDetails.CachedTokens)
-	cc5m := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
-	cc1h := float64(0)
-
-	if usage.UsageSemantic == "anthropic" {
-		cc1h = float64(usage.ClaudeCacheCreation1hTokens)
-		cc5m = float64(usage.ClaudeCacheCreation5mTokens)
-	}
+	// Compatible Chat APIs can report the same TTL breakdown as Messages.
+	// The aggregate includes both TTLs; any remainder is a generic write.
+	cc1h := float64(max(usage.ClaudeCacheCreation1hTokens, 0))
+	cacheCreationTotal := max(float64(usage.PromptTokensDetails.CacheCreationTokensTotal()),
+		float64(max(usage.ClaudeCacheCreation5mTokens, 0))+cc1h)
+	cc5m := cacheCreationTotal - cc1h
 
 	img := float64(usage.PromptTokensDetails.ImageTokens)
 	imgCR := float64(0)
@@ -80,10 +79,16 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	}
 
 	if isClaudeUsageSemantic {
-		// Anthropic input excludes cache reads. When cr has no separate
-		// price, merge those tokens into the input category instead.
+		// Anthropic input excludes cache reads and writes. Categories without
+		// a separate price belong in the input category instead.
 		if !usedVars["cr"] {
 			p += cr
+		}
+		if !usedVars["cc"] {
+			p += cc5m
+		}
+		if !usedVars["cc1h"] {
+			p += cc1h
 		}
 	} else {
 		if usedVars["cr"] {

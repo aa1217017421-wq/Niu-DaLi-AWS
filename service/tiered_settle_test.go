@@ -735,6 +735,70 @@ func TestBuildTieredTokenParams_GPT_NoCacheVar(t *testing.T) {
 	}
 }
 
+func TestTieredCacheWriteBilling(t *testing.T) {
+	const allCachePrices = `tier("standard", p * 4 + cr * 0.2 + cc * 4 + cc1h * 8 + c * 20)`
+	for _, tc := range []struct {
+		name                   string
+		aggregate, fiveMin, hr int
+		expression             string
+		p, cc, cc1h            float64
+		quota                  int
+	}{
+		{"mixed TTLs and generic remainder", 250, 100, 100, allCachePrices, 550, 150, 100, 1920},
+		{"only generic writes priced separately", 250, 100, 100, `tier("standard", p * 4 + cr * 0.2 + cc * 4 + c * 20)`, 650, 150, 100, 1720},
+		{"only one hour writes priced separately", 250, 100, 100, `tier("standard", p * 4 + cr * 0.2 + cc1h * 8 + c * 20)`, 700, 150, 100, 1920},
+		{"writes stay in input without separate prices", 250, 100, 100, `tier("standard", p * 4 + cr * 0.2 + c * 20)`, 800, 150, 100, 1720},
+		{"all cache stays in input without separate prices", 250, 100, 100, `tier("standard", p * 4 + c * 20)`, 1000, 150, 100, 2100},
+		{"aggregate without TTL breakdown", 250, 0, 0, allCachePrices, 550, 250, 0, 1720},
+		{"negative TTL counts retain the aggregate", 250, -100, -100, allCachePrices, 550, 250, 0, 1720},
+		{"TTL breakdown without aggregate", 0, 100, 100, allCachePrices, 600, 100, 100, 1920},
+	} {
+		for _, semantic := range []string{dto.BillingUsageSemanticOpenAI, dto.BillingUsageSemanticAnthropic} {
+			t.Run(tc.name+"/"+semantic, func(t *testing.T) {
+				usage := &dto.Usage{
+					PromptTokens:                1000,
+					CompletionTokens:            10,
+					UsageSemantic:               semantic,
+					ClaudeCacheCreation5mTokens: tc.fiveMin,
+					ClaudeCacheCreation1hTokens: tc.hr,
+					PromptTokensDetails: dto.InputTokenDetails{
+						CachedTokens:     200,
+						CacheWriteTokens: tc.aggregate,
+					},
+				}
+				isClaude := semantic == dto.BillingUsageSemanticAnthropic
+				if isClaude {
+					usage.PromptTokens -= 200 + max(tc.aggregate, tc.fiveMin+tc.hr)
+					usage.PromptTokensDetails.CachedCreationTokens = tc.aggregate
+					usage.PromptTokensDetails.CacheWriteTokens = 0
+				}
+
+				params := BuildTieredTokenParams(usage, isClaude, billingexpr.UsedVars(tc.expression))
+				assert.Equal(t, tc.p, params.P)
+				assert.Equal(t, float64(1000), params.Len)
+				assert.Equal(t, tc.cc, params.CC)
+				assert.Equal(t, tc.cc1h, params.CC1h)
+				result, err := billingexpr.ComputeTieredQuota(makeSnapshot(tc.expression, 1, 1000, 10), params)
+				require.NoError(t, err)
+				assert.Equal(t, tc.quota, result.ActualQuotaAfterGroup)
+			})
+		}
+	}
+
+	t.Run("Kimi Chat one hour writes use the one hour price", func(t *testing.T) {
+		usage := &dto.Usage{
+			PromptTokens:                3540,
+			CompletionTokens:            37,
+			ClaudeCacheCreation1hTokens: 3328,
+			PromptTokensDetails:         dto.InputTokenDetails{CacheWriteTokens: 3328},
+		}
+		params := BuildTieredTokenParams(usage, false, billingexpr.UsedVars(allCachePrices))
+		result, err := billingexpr.ComputeTieredQuota(makeSnapshot(allCachePrices, 0.52, 3540, 37), params)
+		require.NoError(t, err)
+		assert.Equal(t, 7335, result.ActualQuotaAfterGroup)
+	})
+}
+
 func TestBuildTieredTokenParams_GPT_WithImage(t *testing.T) {
 	usage := &dto.Usage{
 		PromptTokens:     1000,
