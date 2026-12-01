@@ -988,6 +988,10 @@ func CreateUser(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgUserCannotCreateHigherLevel)
 		return
 	}
+	if user.Role == common.RoleViewerUser && myRole != common.RoleRootUser {
+		common.ApiErrorI18n(c, i18n.MsgUserViewerRoleRootOnly)
+		return
+	}
 	// Even for admin users, we cannot fully trust them!
 	cleanUser := model.User{
 		Username:    user.Username,
@@ -1122,9 +1126,23 @@ func ManageUser(c *gin.Context) {
 			return
 		}
 		user.Role = common.RoleAdminUser
+	case "set_viewer":
+		if myRole != common.RoleRootUser {
+			common.ApiErrorI18n(c, i18n.MsgUserViewerRoleRootOnly)
+			return
+		}
+		if user.Role != common.RoleCommonUser {
+			common.ApiErrorI18n(c, i18n.MsgUserViewerRequiresCommon)
+			return
+		}
+		user.Role = common.RoleViewerUser
 	case "demote":
 		if user.Role == common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserCannotDemoteRootUser)
+			return
+		}
+		if user.Role == common.RoleViewerUser && myRole != common.RoleRootUser {
+			common.ApiErrorI18n(c, i18n.MsgUserViewerRoleRootOnly)
 			return
 		}
 		if user.Role == common.RoleCommonUser {

@@ -22,14 +22,34 @@ func GetAllLogs(c *gin.Context) {
 	group := c.Query("group")
 	requestId := c.Query("request_id")
 	upstreamRequestId := c.Query("upstream_request_id")
+	role := c.GetInt("role")
+	isViewer := role < common.RoleAdminUser
+	if isViewer {
+		// Viewers must not probe channels or upstream request ids, and only
+		// see usage records whose upstream details can be redacted.
+		channel = 0
+		upstreamRequestId = ""
+		if logType == model.LogTypeUnknown {
+			logType = model.LogTypeConsume
+		}
+		if !model.IsViewerVisibleLogType(logType) {
+			pageInfo.SetTotal(0)
+			pageInfo.SetItems([]*model.Log{})
+			common.ApiSuccess(c, pageInfo)
+			return
+		}
+	}
 	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if c.GetInt("role") < common.RoleRootUser {
+	switch {
+	case isViewer:
+		model.FormatViewerLogs(logs)
+	case role < common.RoleRootUser:
 		model.FormatAdminLogs(logs)
-	} else {
+	default:
 		model.FormatRootLogs(logs)
 	}
 	pageInfo.SetTotal(int(total))
@@ -109,6 +129,9 @@ func GetLogsStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
+	if c.GetInt("role") < common.RoleAdminUser {
+		channel = 0
+	}
 	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
 	if err != nil {
 		common.ApiError(c, err)

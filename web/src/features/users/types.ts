@@ -131,6 +131,7 @@ export interface UserFormData {
 export type ManageUserAction =
   | 'promote'
   | 'demote'
+  | 'set_viewer'
   | 'enable'
   | 'disable'
   | 'delete'

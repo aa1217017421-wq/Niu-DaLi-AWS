@@ -143,6 +143,28 @@ func formatUserLogs(logs []*Log, startIdx int) {
 	assignDisplayLogIds(logs, startIdx)
 }
 
+// IsViewerVisibleLogType reports whether read-only site viewers may list a log
+// type. Viewers only see usage records; top-up, management, login, system and
+// error logs carry operator or upstream details that cannot be redacted safely.
+func IsViewerVisibleLogType(logType int) bool {
+	return logType == LogTypeConsume || logType == LogTypeRefund
+}
+
+// FormatViewerLogs projects site-wide logs for read-only viewers: usage stays,
+// while channel identity, upstream request ids, client IPs, the free-text
+// content (which embeds model/group ratios) and every non-usage metadata key
+// are removed.
+func FormatViewerLogs(logs []*Log) {
+	for i := range logs {
+		logs[i].ChannelId = 0
+		logs[i].ChannelName = ""
+		logs[i].UpstreamRequestId = ""
+		logs[i].Ip = ""
+		logs[i].Content = ""
+		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityViewer)
+	}
+}
+
 // FormatAdminLogs removes root-only diagnostics while retaining operational
 // admin_info. Root callers must not pass their results through this formatter.
 func FormatAdminLogs(logs []*Log) {

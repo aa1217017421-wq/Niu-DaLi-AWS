@@ -29,6 +29,7 @@ import type { AuditLog } from '../api'
 const AUDIT_ROLE_NAMES: Record<number, string> = {
   [ROLE.GUEST]: 'guest',
   [ROLE.USER]: 'user',
+  [ROLE.VIEWER]: 'viewer',
   [ROLE.ADMIN]: 'admin',
   [ROLE.SUPER_ADMIN]: 'root',
 }

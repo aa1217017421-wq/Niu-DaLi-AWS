@@ -213,12 +213,16 @@ const (
 const (
 	RoleGuestUser  = 0
 	RoleCommonUser = 1
+	// RoleViewerUser is a read-only site viewer: it can read site-wide usage
+	// (dashboard data and consume logs) with upstream details redacted, but
+	// passes no admin-only route and holds no management permission.
+	RoleViewerUser = 5
 	RoleAdminUser  = 10
 	RoleRootUser   = 100
 )
 
 func IsValidateRole(role int) bool {
-	return role == RoleGuestUser || role == RoleCommonUser || role == RoleAdminUser || role == RoleRootUser
+	return role == RoleGuestUser || role == RoleCommonUser || role == RoleViewerUser || role == RoleAdminUser || role == RoleRootUser
 }
 
 var (

@@ -52,7 +52,7 @@ export type FlowMetric = 'quota' | 'tokens' | 'requests'
 
 export type FlowOverflowMode = 'aggregate' | 'hide'
 
-export type FlowRole = 'user' | 'admin' | 'root'
+export type FlowRole = 'user' | 'viewer' | 'admin' | 'root'
 
 export type FlowNodeKind =
   | 'user'

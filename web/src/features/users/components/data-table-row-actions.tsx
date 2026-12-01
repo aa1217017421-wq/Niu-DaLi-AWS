@@ -24,6 +24,8 @@ import {
   PowerOff,
   ArrowUp,
   ArrowDown,
+  Eye,
+  EyeOff,
   KeyRound,
   ShieldAlert,
   Link2,
@@ -48,6 +50,7 @@ import {
 } from '@/components/ui/tooltip'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { manageUser, resetUserPasskey, resetUserTwoFA } from '../api'
 import {
@@ -69,6 +72,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const user = row.original
   const { setOpen, setCurrentRow, triggerRefresh } = useUsers()
+  // Granting or revoking the read-only admin role is root-only on the server.
+  const operatorIsRoot = useAuthStore(
+    (state) => state.auth.user?.role === USER_ROLE.ROOT
+  )
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
@@ -133,6 +140,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const isDisabled = user.status === USER_STATUS.DISABLED
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
+  const isViewer = user.role === USER_ROLE.VIEWER
+  const isCommonUser = user.role === USER_ROLE.USER
 
   if (isUserDeleted(user)) {
     return null
@@ -188,11 +197,29 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
         )}
 
+        {operatorIsRoot && isViewer && (
+          <DropdownMenuItem onClick={() => handleManage('demote')}>
+            {t('Revoke Read-only Admin')}
+            <DropdownMenuShortcut>
+              <EyeOff size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
         {!isAdmin && (
           <DropdownMenuItem onClick={() => handleManage('promote')}>
             {t('Promote')}
             <DropdownMenuShortcut>
               <ArrowUp size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
+        {operatorIsRoot && isCommonUser && (
+          <DropdownMenuItem onClick={() => handleManage('set_viewer')}>
+            {t('Set as Read-only Admin')}
+            <DropdownMenuShortcut>
+              <Eye size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
         )}

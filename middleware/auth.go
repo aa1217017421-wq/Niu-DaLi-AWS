@@ -103,6 +103,15 @@ func UserAuth() func(c *gin.Context) {
 	}
 }
 
+// ViewerAuth admits read-only site viewers as well as admins and root. Only
+// mount it on read endpoints whose handlers redact upstream details for
+// callers below RoleAdminUser.
+func ViewerAuth() func(c *gin.Context) {
+	return func(c *gin.Context) {
+		authHelper(c, common.RoleViewerUser)
+	}
+}
+
 func AdminAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleAdminUser)
