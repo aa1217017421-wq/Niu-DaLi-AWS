@@ -104,6 +104,8 @@ const (
 	MsgUserAlreadyAdmin              = "user.already_admin"
 	MsgUserAlreadyCommon             = "user.already_common"
 	MsgUserAdminCannotPromote        = "user.admin_cannot_promote"
+	MsgUserViewerRoleRootOnly        = "user.viewer_role_root_only"
+	MsgUserViewerRequiresCommon      = "user.viewer_requires_common"
 	MsgUserOriginalPasswordError     = "user.original_password_error"
 	MsgUserInviteQuotaInsufficient   = "user.invite_quota_insufficient"
 	MsgUserTransferQuotaMinimum      = "user.transfer_quota_minimum"

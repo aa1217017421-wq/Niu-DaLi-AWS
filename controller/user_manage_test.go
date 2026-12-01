@@ -606,3 +606,90 @@ func TestManageUserQuotaCacheUsesCommittedIntegerDifference(t *testing.T) {
 		})
 	}
 }
+
+// TestManageUserViewerRoleIsRootOnly protects the read-only viewer contract:
+// only root may grant or revoke the viewer role, and only common users can
+// become viewers.
+func TestManageUserViewerRoleIsRootOnly(t *testing.T) {
+	cases := []struct {
+		name         string
+		operatorRole int
+		targetRole   int
+		action       string
+		wantSuccess  bool
+		wantRole     int
+	}{
+		{"root grants viewer to common user", common.RoleRootUser, common.RoleCommonUser, "set_viewer", true, common.RoleViewerUser},
+		{"admin cannot grant viewer", common.RoleAdminUser, common.RoleCommonUser, "set_viewer", false, common.RoleCommonUser},
+		{"root cannot turn admin into viewer", common.RoleRootUser, common.RoleAdminUser, "set_viewer", false, common.RoleAdminUser},
+		{"viewer is not re-granted", common.RoleRootUser, common.RoleViewerUser, "set_viewer", false, common.RoleViewerUser},
+		{"root revokes viewer", common.RoleRootUser, common.RoleViewerUser, "demote", true, common.RoleCommonUser},
+		{"admin cannot revoke viewer", common.RoleAdminUser, common.RoleViewerUser, "demote", false, common.RoleViewerUser},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			previousMaster := common.IsMasterNode
+			common.IsMasterNode = false
+			t.Cleanup(func() { common.IsMasterNode = previousMaster })
+			require.NoError(t, authz.Init(db))
+
+			target := model.User{
+				Username: "viewer-target", Password: "password", Role: tc.targetRole,
+				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+			}
+			require.NoError(t, db.Create(&target).Error)
+
+			gin.SetMode(gin.TestMode)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage",
+				strings.NewReader(fmt.Sprintf(`{"id":%d,"action":%q}`, target.Id, tc.action)))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("id", 9999)
+			c.Set("role", tc.operatorRole)
+			c.Set("username", "operator")
+			ManageUser(c)
+
+			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess))
+			var updated model.User
+			require.NoError(t, db.First(&updated, target.Id).Error)
+			assert.Equal(t, tc.wantRole, updated.Role)
+			if tc.wantSuccess {
+				assert.Greater(t, updated.AuthVersion, int64(1), "role change must invalidate existing sessions")
+			}
+		})
+	}
+}
+
+func TestCreateUserViewerRoleIsRootOnly(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = false
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	require.NoError(t, authz.Init(db))
+	for _, tc := range []struct {
+		operatorRole int
+		username     string
+		wantSuccess  bool
+	}{
+		{common.RoleAdminUser, "admin-made-viewer", false},
+		{common.RoleRootUser, "root-made-viewer", true},
+	} {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/",
+			strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"password123","role":%d}`, tc.username, common.RoleViewerUser)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", 9999)
+		c.Set("role", tc.operatorRole)
+		c.Set("username", "operator")
+		CreateUser(c)
+
+		assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess), tc.username)
+		var count int64
+		require.NoError(t, db.Model(&model.User{}).Where("username = ?", tc.username).Count(&count).Error)
+		assert.Equal(t, map[bool]int64{true: 1, false: 0}[tc.wantSuccess], count, tc.username)
+	}
+}

@@ -246,6 +246,8 @@ const NODE_BUILDERS: Record<
 const ROLE_FLOW_STAGES: Record<FlowRole, FlowNodeKind[]> = {
   root: ['user', 'node', 'token', 'group', 'model', 'channel'],
   admin: ['user', 'group', 'model', 'channel'],
+  // Read-only admins never receive channel data from the backend.
+  viewer: ['user', 'group', 'model'],
   user: ['token', 'group', 'model'],
 }
 

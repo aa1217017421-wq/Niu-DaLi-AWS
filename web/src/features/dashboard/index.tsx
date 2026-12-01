@@ -245,12 +245,15 @@ export function Dashboard() {
 
   const meta = SECTION_META[activeSection] ?? SECTION_META.overview
   const isAdmin = Boolean(userRole && userRole >= ROLE.ADMIN)
+  // User Analytics is site-wide usage, which read-only admins may also read.
+  const isSiteView = Boolean(userRole && userRole >= ROLE.VIEWER)
   const visibleSections = useMemo(
     () =>
       DASHBOARD_SECTION_IDS.filter(
-        (section) => section !== 'overview' && (section !== 'users' || isAdmin)
+        (section) =>
+          section !== 'overview' && (section !== 'users' || isSiteView)
       ),
-    [isAdmin]
+    [isSiteView]
   )
   const handleSectionChange = useCallback(
     (section: string) => {

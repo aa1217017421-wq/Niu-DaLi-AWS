@@ -162,6 +162,8 @@ export function UsersMutateDrawer({
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
+  // The read-only admin role is root-only on the server.
+  const canAssignViewerRole = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
@@ -281,6 +283,14 @@ export function UsersMutateDrawer({
                         <Select
                           items={[
                             { value: '1', label: t('Common User') },
+                            ...(canAssignViewerRole
+                              ? [
+                                  {
+                                    value: String(ROLE.VIEWER),
+                                    label: t('Read-only Admin'),
+                                  },
+                                ]
+                              : []),
                             { value: '10', label: t('Admin') },
                           ]}
                           onValueChange={(value) =>
@@ -299,6 +309,11 @@ export function UsersMutateDrawer({
                               <SelectItem value='1'>
                                 {t('Common User')}
                               </SelectItem>
+                              {canAssignViewerRole && (
+                                <SelectItem value={String(ROLE.VIEWER)}>
+                                  {t('Read-only Admin')}
+                                </SelectItem>
+                              )}
                               <SelectItem value='10'>{t('Admin')}</SelectItem>
                             </SelectGroup>
                           </SelectContent>

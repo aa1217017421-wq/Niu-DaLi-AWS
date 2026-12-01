@@ -160,8 +160,12 @@ export function buildApiParams(config: {
   searchParams: Record<string, unknown>
   columnFilters?: Array<{ id: string; value: unknown }>
   isAdmin: boolean
+  // Site-wide views (admins and read-only admins) may filter by username;
+  // only admins may filter by channel. Defaults to `isAdmin`.
+  isSiteView?: boolean
 }): GetLogsParams {
   const { page, pageSize, searchParams, columnFilters = [], isAdmin } = config
+  const isSiteView = config.isSiteView ?? isAdmin
 
   // Helper to process type parameter (single value from array)
   const processType = (value: unknown): number | undefined => {
@@ -190,7 +194,7 @@ export function buildApiParams(config: {
     ...(isAdmin && searchParams.channel
       ? { channel: Number(searchParams.channel) || 0 }
       : {}),
-    ...(isAdmin && searchParams.username
+    ...(isSiteView && searchParams.username
       ? { username: String(searchParams.username) }
       : {}),
     ...(searchParams.requestId
@@ -224,7 +228,7 @@ export function buildApiParams(config: {
           if (isAdmin) params.channel = Number(value) || 0
           break
         case 'username':
-          if (isAdmin) params.username = String(value)
+          if (isSiteView) params.username = String(value)
           break
       }
     })
@@ -245,6 +249,7 @@ export async function fetchLogsByCategory(
 ): Promise<GetLogsResponse> {
   const { logCategory, isAdmin, page, pageSize, searchParams, columnFilters } =
     config
+  const isSiteView = config.isSiteView ?? isAdmin
 
   if (logCategory === 'common') {
     const params = buildApiParams({
@@ -253,8 +258,9 @@ export async function fetchLogsByCategory(
       searchParams,
       columnFilters,
       isAdmin,
+      isSiteView,
     })
-    return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
+    return isSiteView ? await getAllLogs(params) : await getUserLogs(params)
   }
 
   // For drawing and task logs

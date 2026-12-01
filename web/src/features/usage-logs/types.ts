@@ -502,6 +502,9 @@ export interface GetTaskLogsParams {
 export interface FetchLogsConfig {
   logCategory: LogCategory
   isAdmin: boolean
+  // Common logs only: fetch site-wide logs (admins and read-only admins).
+  // Task and drawing logs stay admin-only. Defaults to `isAdmin`.
+  isSiteView?: boolean
   page: number
   pageSize: number
   searchParams: Record<string, unknown>
