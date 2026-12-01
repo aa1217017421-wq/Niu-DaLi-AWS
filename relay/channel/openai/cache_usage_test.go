@@ -9,10 +9,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,6 +98,108 @@ func TestKimiChatCacheUsagePreservesAccountingDialect(t *testing.T) {
 					assert.NotContains(t, recorder.Body.String(), `"billing_usage"`)
 				})
 			}
+		}
+	}
+}
+
+func TestMoonshotKimiChatBodyCacheWriteTTLs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	// Shanghai consume log 2952: group ratio 0.52, billed 7384 before the fix.
+	const expression = `tier("standard", p * 2 + cr * 0.2 + cc * 2 + cc1h * 4 + c * 10)`
+	const oneHour = `,"cache_write_tokens_details":{"ttl_5m_tokens":0,"ttl_1h_tokens":14080}},"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":14080}`
+	for _, tc := range []struct {
+		name, origin, usage string
+		fiveM, oneH         int
+		marked              bool
+		quota               int
+	}{
+		{"1h writes", "kimi-k3.1-pro", oneHour, 0, 14080, true, 14706},
+		{"1h writes on highspeed", "kimi-k3.1-pro-highspeed", oneHour, 0, 14080, true, 14706},
+		{"5m writes", "kimi-k3.1-pro", `,"cache_write_tokens_details":{"ttl_5m_tokens":14080,"ttl_1h_tokens":0}},"cache_creation":{"ephemeral_5m_input_tokens":14080,"ephemeral_1h_input_tokens":0}`, 14080, 0, true, 7384},
+		{"cache_creation shape only", "kimi-k3.1-pro", `},"cache_creation":{"ephemeral_1h_input_tokens":14080}`, 0, 14080, true, 14706},
+		{"aggregate without TTL split", "kimi-k3.1-pro", `}`, 0, 0, false, 7384},
+		{"shapes disagree", "kimi-k3.1-pro", `,"cache_write_tokens_details":{"ttl_5m_tokens":0,"ttl_1h_tokens":14080}},"cache_creation":{"ephemeral_5m_input_tokens":14080,"ephemeral_1h_input_tokens":0}`, 0, 0, false, 7384},
+		{"tiers exceed aggregate", "kimi-k3.1-pro", `,"cache_write_tokens_details":{"ttl_5m_tokens":14080,"ttl_1h_tokens":14080}}`, 0, 0, false, 7384},
+		{"negative tier", "kimi-k3.1-pro", `,"cache_write_tokens_details":{"ttl_5m_tokens":-14080,"ttl_1h_tokens":14080}}`, 0, 0, false, 7384},
+		{"other Moonshot model", "kimi-k2.5", oneHour, 0, 0, false, 7384},
+	} {
+		usage := `{"prompt_tokens":14120,"completion_tokens":16,"total_tokens":14136,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":14080` + tc.usage + `}`
+		for _, stream := range []bool{false, true} {
+			mode := "json"
+			if stream {
+				mode = "stream"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: tc.origin,
+					ChannelMeta: &relaycommon.ChannelMeta{
+						ChannelType:       constant.ChannelTypeMoonshot,
+						UpstreamModelName: tc.origin + "-wcy",
+					},
+					RelayFormat:        types.RelayFormatOpenAI,
+					RelayMode:          relayconstant.RelayModeChatCompletions,
+					IsStream:           stream,
+					ShouldIncludeUsage: true,
+					DisablePing:        true,
+					StreamStatus:       relaycommon.NewStreamStatus(),
+				}
+				body := `{"id":"test","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":` + usage + `}`
+				contentType := "application/json"
+				if stream {
+					body = `data: {"id":"test","model":"m","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}` + "\n\n" +
+						`data: {"id":"test","model":"m","choices":[],"usage":` + usage + "}\n\ndata: [DONE]\n\n"
+					contentType = "text/event-stream"
+				}
+				response := &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Header:     http.Header{"Content-Type": {contentType}},
+				}
+				var relayed *dto.Usage
+				var apiErr *types.NewAPIError
+				if stream {
+					relayed, apiErr = OaiStreamHandler(ctx, info, response)
+				} else {
+					relayed, apiErr = OpenaiHandler(ctx, info, response)
+				}
+				require.Nil(t, apiErr)
+				require.NotNil(t, relayed)
+
+				billed := relayed
+				if tc.marked {
+					require.NotNil(t, relayed.BillingUsage)
+					canonical, ok := relayed.BillingUsage.CanonicalUsage()
+					require.True(t, ok)
+					assert.Equal(t, dto.BillingUsageSemanticOpenAI, canonical.UsageSemantic)
+					billed = canonical
+				} else {
+					assert.Nil(t, relayed.BillingUsage)
+				}
+				assert.Equal(t, 14080, billed.PromptTokensDetails.CacheCreationTokensTotal())
+				assert.Equal(t, tc.fiveM, billed.ClaudeCacheCreation5mTokens)
+				assert.Equal(t, tc.oneH, billed.ClaudeCacheCreation1hTokens)
+				assert.NotContains(t, recorder.Body.String(), `"billing_usage"`)
+
+				params := service.BuildTieredTokenParams(billed, false, billingexpr.UsedVars(expression))
+				assert.Equal(t, float64(14080-tc.oneH), params.CC)
+				assert.Equal(t, float64(tc.oneH), params.CC1h)
+				result, err := billingexpr.ComputeTieredQuota(&billingexpr.BillingSnapshot{
+					BillingMode:  "tiered_expr",
+					ExprString:   expression,
+					ExprHash:     billingexpr.ExprHashString(expression),
+					GroupRatio:   0.52,
+					QuotaPerUnit: 500_000,
+				}, params)
+				require.NoError(t, err)
+				assert.Equal(t, tc.quota, result.ActualQuotaAfterGroup)
+			})
 		}
 	}
 }
