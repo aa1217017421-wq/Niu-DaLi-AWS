@@ -429,6 +429,8 @@ func TestKimiErrorsKeepUpstreamDiagnosticsPrivate(t *testing.T) {
 func TestKimiChatRequestValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const highspeed = "kimi-k3.1-pro-highspeed"
+	const weatherTool = `{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}`
+	const emptyEnumTool = `{"type":"function","function":{"name":"set_color","parameters":{"type":"object","properties":{"color":{"type":"string","enum":[]}},"required":["color"]}}}`
 	for _, tc := range []struct {
 		name       string
 		model      string
@@ -462,6 +464,11 @@ func TestKimiChatRequestValidation(t *testing.T) {
 		{name: "named tool with standard thinking off", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true},
 		{name: "named tool with effort none", model: "kimi-k3.1-pro", parameters: `,"reasoning_effort":"none","tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true, forwarded: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`},
 		{name: "automatic tool with high effort preserved", model: highspeed, parameters: `,"thinking":{"type":"enabled","effort":"high"},"tool_choice":"auto"`, valid: true},
+		{name: "uncallable tool dropped beside a callable one", model: "kimi-k3.1-pro", parameters: `,"tools":[` + weatherTool + `,` + emptyEnumTool + `],"tool_choice":"auto"`, valid: true, forwarded: `,"tools":[` + weatherTool + `],"tool_choice":"auto"`},
+		{name: "nested uncallable tool leaves no tools", model: "kimi-k3.1-pro", parameters: `,"tools":[{"type":"function","function":{"name":"style","parameters":{"type":"object","properties":{"style":{"type":"object","properties":{"color":{"type":"string","enum":[]}},"required":["color"]}},"required":["style"]}}}],"tool_choice":"auto","max_tokens":400`, valid: true, forwarded: `,"max_tokens":400`},
+		{name: "optional empty enum property removed", model: "kimi-k3.1-pro", parameters: `,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string","enum":[]}},"required":["city"]}}}]`, valid: true, forwarded: `,"tools":[` + weatherTool + `]`},
+		{name: "named uncallable tool", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"tools":[` + emptyEnumTool + `],"tool_choice":{"type":"function","function":{"name":"set_color"}}`, field: "tool_choice"},
+		{name: "required tool choice with only uncallable tools", model: highspeed, parameters: `,"tools":[` + emptyEnumTool + `],"tool_choice":"required"`, field: "tool_choice"},
 		{name: "explicit cache mode", model: "kimi-k3.1-pro", parameters: `,"prompt_cache_options":{"mode":"explicit"}`, field: "prompt_cache_options.mode"},
 		{name: "implicit cache mode", model: highspeed, parameters: `,"prompt_cache_options":{"mode":"implicit","ttl":"1h"}`, valid: true},
 		{name: "unsupported cache ttl", model: highspeed, parameters: `,"prompt_cache_options":{"ttl":"2h"}`, field: "prompt_cache_options.ttl"},

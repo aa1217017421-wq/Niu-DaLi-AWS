@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -453,7 +454,9 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 // ValidateKimiChatRequest applies K3.1's model-specific contract both before
 // channel selection and after model mapping or protocol conversion. It also
 // rewrites the OpenAI-style reasoning_effort "none" into Kimi's native
-// thinking switch, which is what re-encoded requests send upstream.
+// thinking switch and drops tools that can never be called, which is what
+// re-encoded requests send upstream. Pass-through channels forward the
+// client body unchanged.
 func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
 	if !dto.IsKimiK31Model(request.Model) {
 		return nil
@@ -496,6 +499,9 @@ func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) 
 	if tool, ok := request.ToolChoice.(map[string]any); ok && tool["type"] == "function" && !thinkingDisabled {
 		return requestFieldError(c, "tool_choice", "tool_choice cannot name a function when thinking is enabled")
 	}
+	if err := dropUncallableKimiTools(c, request); err != nil {
+		return err
+	}
 	for i := range request.Messages {
 		message := &request.Messages[i]
 		if message.Role == "developer" {
@@ -517,6 +523,70 @@ func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) 
 		}
 	}
 	return nil
+}
+
+// dropUncallableKimiTools removes function tools that can never be called
+// because a required argument must take a value from an empty enum, and
+// removes optional properties whose enum is empty. Moonshot rejects any tool
+// schema containing `enum: []`, while the model could never produce valid
+// arguments for it anyway. Forcing a call to a dropped tool is an error.
+func dropUncallableKimiTools(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+	if len(request.Tools) == 0 {
+		return nil
+	}
+	var dropped []string
+	callable := make([]dto.ToolCallRequest, 0, len(request.Tools))
+	for _, tool := range request.Tools {
+		schema, ok := tool.Function.Parameters.(map[string]any)
+		if tool.Type != "function" || !ok || kimiSchemaSatisfiable(schema) {
+			callable = append(callable, tool)
+			continue
+		}
+		dropped = append(dropped, tool.Function.Name)
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	reason := " requires a value from an empty enum, so it can never be called"
+	if choice, ok := request.ToolChoice.(map[string]any); ok {
+		function, _ := choice["function"].(map[string]any)
+		name, _ := function["name"].(string)
+		if slices.Contains(dropped, name) {
+			return requestFieldError(c, "tool_choice", "tool_choice names function "+name+", which"+reason)
+		}
+	}
+	request.Tools = callable
+	if len(callable) > 0 {
+		return nil
+	}
+	if request.ToolChoice == "required" {
+		return requestFieldError(c, "tool_choice", "tool_choice is required, but every tool"+reason)
+	}
+	request.Tools = nil
+	request.ToolChoice = nil
+	return nil
+}
+
+// kimiSchemaSatisfiable reports whether some value can satisfy an object
+// property schema, deleting optional properties that no value can satisfy.
+// Only empty enums reached through properties are recognized.
+func kimiSchemaSatisfiable(schema map[string]any) bool {
+	if enum, ok := schema["enum"].([]any); ok && len(enum) == 0 {
+		return false
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	required, _ := schema["required"].([]any)
+	for name, property := range properties {
+		propertySchema, ok := property.(map[string]any)
+		if !ok || kimiSchemaSatisfiable(propertySchema) {
+			continue
+		}
+		if slices.Contains(required, any(name)) {
+			return false
+		}
+		delete(properties, name)
+	}
+	return true
 }
 
 func validateSafetyIdentifier(c *gin.Context, identifier json.RawMessage) error {
