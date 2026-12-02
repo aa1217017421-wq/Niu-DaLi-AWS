@@ -451,7 +451,9 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 }
 
 // ValidateKimiChatRequest applies K3.1's model-specific contract both before
-// channel selection and after model mapping or protocol conversion.
+// channel selection and after model mapping or protocol conversion. It also
+// rewrites the OpenAI-style reasoning_effort "none" into Kimi's native
+// thinking switch, which is what re-encoded requests send upstream.
 func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
 	if !dto.IsKimiK31Model(request.Model) {
 		return nil
@@ -460,6 +462,16 @@ func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) 
 		return err
 	}
 	thinking := gjson.GetBytes(request.THINKING, "type").String()
+	if request.ReasoningEffort == "none" {
+		if thinking != "" && thinking != "disabled" {
+			return requestFieldError(c, "reasoning_effort", "reasoning_effort none conflicts with thinking type "+thinking)
+		}
+		if thinking == "" {
+			request.THINKING = []byte(`{"type":"disabled"}`)
+			thinking = "disabled"
+		}
+		request.ReasoningEffort = ""
+	}
 	thinkingDisabled := thinking == "disabled"
 	if strings.EqualFold(request.Model, "kimi-k3.1-pro-highspeed") {
 		temperature := 1.0
@@ -523,11 +535,12 @@ func validateKimiReasoningEffort(c *gin.Context, model, field, effort string) er
 	if !dto.IsKimiK31Model(model) {
 		return nil
 	}
+	// "none" is the OpenAI-compatible way to turn thinking off.
 	switch effort {
-	case "", "low", "high", "max":
+	case "", "none", "low", "high", "max":
 		return nil
 	default:
-		return requestFieldError(c, field, field+" must be one of: low, high, max")
+		return requestFieldError(c, field, field+" must be one of: none, low, high, max")
 	}
 }
 

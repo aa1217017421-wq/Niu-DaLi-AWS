@@ -148,7 +148,7 @@ func TestKimiReasoningEffortContract(t *testing.T) {
 			{"high", "kimi-k3.1-pro", "high", true},
 			{"max", "KIMI-K3.1-PRO-HIGHSPEED", "max", true},
 			{"ultra", "kimi-k3.1-pro-highspeed", "ultra", false},
-			{"none", "kimi-k3.1-pro", "none", false},
+			{"none", "kimi-k3.1-pro", "none", true},
 			{"case sensitive effort", "kimi-k3.1-pro", "HIGH", false},
 			{"other model preserves none", "other-model", "none", true},
 			{"other model preserves vendor effort", "other-model", "ultra", true},
