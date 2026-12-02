@@ -225,3 +225,132 @@ func TestKimiChatCacheUsageKeepsExistingProvenance(t *testing.T) {
 		})
 	}
 }
+
+func TestMoonshotKimiResponsesViaChatCacheUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	for _, tc := range []struct {
+		name, details, creation  string
+		read, write, fiveM, oneH int
+	}{
+		{"1h writes", `"cached_tokens":0,"cache_write_tokens":14080,"cache_write_tokens_details":{"ttl_5m_tokens":0,"ttl_1h_tokens":14080}`, `,"cache_creation":{"ephemeral_1h_input_tokens":14080}`, 0, 14080, 0, 14080},
+		{"5m writes", `"cached_tokens":0,"cache_write_tokens":14080,"cache_write_tokens_details":{"ttl_5m_tokens":14080,"ttl_1h_tokens":0}`, `,"cache_creation":{"ephemeral_5m_input_tokens":14080}`, 0, 14080, 14080, 0},
+		{"cache hit", `"cached_tokens":14080,"cache_write_tokens":0`, "", 14080, 0, 0, 0},
+	} {
+		for _, mode := range []string{"json", "stream", "stream usage before choices"} {
+			stream := mode != "json"
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "public-alias",
+					ChannelMeta: &relaycommon.ChannelMeta{
+						ChannelType: constant.ChannelTypeMoonshot, UpstreamModelName: "kimi-k3.1-pro-highspeed",
+					},
+					RelayFormat: types.RelayFormatOpenAIResponses,
+					RelayMode:   relayconstant.RelayModeResponses, IsStream: stream, DisablePing: true,
+				}
+				usageBody := `{"prompt_tokens":14120,"completion_tokens":16,"total_tokens":14136,"prompt_tokens_details":{` + tc.details + `}` + tc.creation + `}`
+				body := `{"id":"test","model":"kimi-k3.1-pro-highspeed","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":` + usageBody + `}`
+				contentType := "application/json"
+				if stream {
+					// Preserve prompt counts from an earlier partial snapshot. A
+					// repeated cumulative usage and a final empty usage must not
+					// double-count or erase the terminal response's cache counters.
+					partial := `{"completion_tokens":16,"prompt_tokens_details":{` + tc.details + `}` + tc.creation + `}`
+					body = `data: {"id":"test","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14120}}` + "\n\n" +
+						`data: {"id":"test","choices":[],"usage":` + partial + "}\n\n" +
+						`data: {"id":"test","choices":[],"usage":` + usageBody + "}\n\n" +
+						`data: {"id":"test","choices":[],"usage":{}}` + "\n\ndata: [DONE]\n\n"
+					if mode == "stream usage before choices" {
+						inputUsage := `{"prompt_tokens":14120,"prompt_tokens_details":{` + tc.details + `}` + tc.creation + `}`
+						body = `data: {"id":"test","choices":[],"usage":` + inputUsage + "}\n\n" +
+							`data: {"id":"test","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}` + "\n\n" +
+							`data: {"id":"test","choices":[],"usage":{"completion_tokens":16}}` + "\n\n" +
+							`data: {"id":"test","choices":[],"usage":{}}` + "\n\ndata: [DONE]\n\n"
+					}
+					contentType = "text/event-stream"
+				}
+				response := &http.Response{
+					StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)),
+					Header: http.Header{"Content-Type": {contentType}},
+				}
+				var relayed *dto.Usage
+				var apiErr *types.NewAPIError
+				if stream {
+					relayed, apiErr = OaiChatToResponsesStreamHandler(ctx, info, response)
+				} else {
+					relayed, apiErr = OaiChatToResponsesHandler(ctx, info, response)
+				}
+				require.Nil(t, apiErr)
+				require.NotNil(t, relayed)
+				require.NotNil(t, relayed.BillingUsage)
+				canonical, ok := relayed.BillingUsage.CanonicalUsage()
+				require.True(t, ok)
+				assert.Equal(t, dto.BillingUsageSemanticOpenAI, canonical.UsageSemantic)
+				assert.Equal(t, 14120, canonical.PromptTokens)
+				assert.Equal(t, 16, canonical.CompletionTokens)
+				assert.Equal(t, 14136, canonical.TotalTokens)
+				assert.Equal(t, tc.read, canonical.PromptTokensDetails.CachedTokens)
+				assert.Equal(t, tc.write, canonical.PromptTokensDetails.CacheCreationTokensTotal())
+				assert.Equal(t, tc.fiveM, canonical.ClaudeCacheCreation5mTokens)
+				assert.Equal(t, tc.oneH, canonical.ClaudeCacheCreation1hTokens)
+
+				var terminal dto.OpenAIResponsesResponse
+				if stream {
+					found := false
+					for _, line := range strings.Split(recorder.Body.String(), "\n") {
+						data, ok := strings.CutPrefix(line, "data: ")
+						if !ok {
+							continue
+						}
+						var event dto.ResponsesStreamResponse
+						require.NoError(t, common.UnmarshalJsonStr(data, &event))
+						if event.Type == "response.completed" {
+							require.NotNil(t, event.Response)
+							terminal = *event.Response
+							found = true
+						}
+					}
+					require.True(t, found, "terminal event is required")
+				} else {
+					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &terminal))
+				}
+				require.NotNil(t, terminal.Usage)
+				assert.Equal(t, 14120, terminal.Usage.InputTokens)
+				assert.Equal(t, 16, terminal.Usage.OutputTokens)
+				require.NotNil(t, terminal.Usage.InputTokensDetails)
+				assert.Equal(t, tc.read, terminal.Usage.InputTokensDetails.CachedTokens)
+				assert.Equal(t, tc.write, terminal.Usage.InputTokensDetails.CacheCreationTokensTotal())
+				assert.Equal(t, tc.fiveM, terminal.Usage.ClaudeCacheCreation5mTokens)
+				assert.Equal(t, tc.oneH, terminal.Usage.ClaudeCacheCreation1hTokens)
+			})
+		}
+	}
+}
+
+func TestResponsesViaChatRejectsEmptyStreams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, body := range []string{"", " \n\n", ": heartbeat\n\ndata: [DONE]\n\n", "data: {}\n\ndata: [DONE]\n\n", "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":1,\"total_tokens\":12}}\n\ndata: [DONE]\n\n"} {
+		t.Run(body, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "kimi-k3.1-pro-highspeed"}}
+			response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {"text/event-stream"}}}
+			usage, apiErr := OaiChatToResponsesStreamHandler(ctx, info, response)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.Nil(t, usage)
+			assert.Empty(t, recorder.Body.String())
+			assert.True(t, info.StreamStatus.ResponseFailed())
+		})
+	}
+}

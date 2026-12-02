@@ -35,6 +35,7 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
+	applyUsagePostProcessing(info, &chatResp.Usage, body)
 	info.ObserveResponseModel(chatResp.Model)
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
@@ -79,6 +80,8 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
+	var upstreamUsage *dto.Usage
+	sawChunk := false
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		data, err := common.Marshal(event.Payload)
@@ -141,6 +144,29 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		if len(chunk.Choices) > 0 {
+			sawChunk = true
+		}
+		if chunk.Usage != nil {
+			// Usage frames are cumulative snapshots. Preserve earlier fields
+			// across partial/empty trailing frames without summing duplicates.
+			upstreamUsage = dto.MergeUsageNonZero(upstreamUsage, chunk.Usage)
+			snapshot := *upstreamUsage
+			applyUsagePostProcessing(info, &snapshot, common.StringToByteSlice(data))
+			// Retain normalized upstream cache facts across later partial frames.
+			// Keep locally created billing snapshots detached so each later
+			// cumulative snapshot includes newly reported completion counts.
+			upstreamUsage.PromptTokensDetails = snapshot.PromptTokensDetails
+			upstreamUsage.ClaudeCacheCreation5mTokens = snapshot.ClaudeCacheCreation5mTokens
+			upstreamUsage.ClaudeCacheCreation1hTokens = snapshot.ClaudeCacheCreation1hTokens
+			chunk.Usage = &snapshot
+		}
+		if !sawChunk {
+			// Some compatible upstreams report input/cache usage before the
+			// first choice. Retain it without starting a response for usage alone.
+			state.SetUsage(chunk.Usage)
+			return
+		}
 		info.ObserveResponseModel(chunk.Model)
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
@@ -169,12 +195,20 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if streamErr != nil {
 		return nil, streamErr
 	}
+	if !sawChunk {
+		info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponseBody), "upstream_error", http.StatusBadGateway)
+		return nil, types.NewOpenAIError(fmt.Errorf("upstream returned no response stream chunks"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
 
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		state.SetUsage(usage)
+	} else {
+		usage = relayconvert.NormalizeResponsesUsage(usage)
 	}
+	// The converter's terminal response must use the merged snapshot too;
+	// its last individual frame may omit cache details or contain zero counts.
+	state.SetUsage(usage)
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {

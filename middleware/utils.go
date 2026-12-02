@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"fmt"
+	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
@@ -23,13 +24,35 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		Message:    message,
 		StatusCode: statusCode,
 	}) {
-		c.JSON(statusCode, gin.H{
-			"error": gin.H{
-				"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
-				"type":    "new_api_error",
-				"code":    codeStr,
-			},
-		})
+		responseMessage := common.MessageWithRequestId(message, c.GetString(common.RequestIdKey))
+		if c.Request.URL.Path == "/v1/messages" || c.Request.URL.Path == "/v1/messages/count_tokens" {
+			errorType := "api_error"
+			switch statusCode {
+			case http.StatusBadRequest:
+				errorType = "invalid_request_error"
+			case http.StatusUnauthorized:
+				errorType = "authentication_error"
+			case http.StatusForbidden:
+				errorType = "permission_error"
+			case http.StatusNotFound:
+				errorType = "not_found_error"
+			case http.StatusRequestEntityTooLarge:
+				errorType = "request_too_large"
+			case http.StatusTooManyRequests:
+				errorType = "rate_limit_error"
+			case http.StatusServiceUnavailable:
+				errorType = "overloaded_error"
+			}
+			c.JSON(statusCode, gin.H{"type": "error", "error": types.ClaudeError{Type: errorType, Message: responseMessage}})
+		} else {
+			c.JSON(statusCode, gin.H{
+				"error": gin.H{
+					"message": responseMessage,
+					"type":    "new_api_error",
+					"code":    codeStr,
+				},
+			})
+		}
 	}
 	c.Abort()
 	logger.LogError(c.Request.Context(), fmt.Sprintf("user %d | %s", userId, message))

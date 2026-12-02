@@ -150,6 +150,14 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if ExceedsMaxTokensLimit(request.MaxOutputTokens) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
+	if err := validateSafetyIdentifier(c, request.SafetyIdentifier); err != nil {
+		return nil, err
+	}
+	if request.Reasoning != nil {
+		if err := validateKimiReasoningEffort(c, request.Model, "reasoning.effort", request.Reasoning.Effort); err != nil {
+			return nil, err
+		}
+	}
 	return request, nil
 }
 
@@ -362,7 +370,7 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if !dto.IsKimiK31Model(textRequest.Model) {
 		textRequest.TTL = nil
 	} else if textRequest.TTL != nil && *textRequest.TTL != "5m" && *textRequest.TTL != "1h" {
-		return nil, kimiRequestFieldError(c, "ttl", "ttl must be 5m or 1h")
+		return nil, requestFieldError(c, "ttl", "ttl must be 5m or 1h")
 	}
 	if err = validateClaudeRequest(textRequest); err != nil {
 		return nil, err
@@ -398,6 +406,9 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	if textRequest.Model == "" {
 		return nil, errors.New("model is required")
 	}
+	if err := validateSafetyIdentifier(c, textRequest.SafetyIdentifier); err != nil {
+		return nil, err
+	}
 	if textRequest.WebSearchOptions != nil {
 		if textRequest.WebSearchOptions.SearchContextSize != "" {
 			validSizes := map[string]bool{
@@ -423,10 +434,8 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 		if len(textRequest.Messages) == 0 && textRequest.Prefix == nil && textRequest.Suffix == nil {
 			return nil, errors.New("field messages is required")
 		}
-		if dto.IsKimiK31Model(textRequest.Model) {
-			if err := validateKimiChatRequest(c, textRequest); err != nil {
-				return nil, err
-			}
+		if err := ValidateKimiChatRequest(c, textRequest); err != nil {
+			return nil, err
 		}
 	case relayconstant.RelayModeEmbeddings:
 	case relayconstant.RelayModeModerations:
@@ -441,37 +450,45 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	return textRequest, nil
 }
 
-func validateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+// ValidateKimiChatRequest applies K3.1's model-specific contract both before
+// channel selection and after model mapping or protocol conversion.
+func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+	if !dto.IsKimiK31Model(request.Model) {
+		return nil
+	}
+	if err := validateKimiReasoningEffort(c, request.Model, "reasoning_effort", request.ReasoningEffort); err != nil {
+		return err
+	}
 	thinking := gjson.GetBytes(request.THINKING, "type").String()
-	thinkingDisabled := request.ReasoningEffort == "none" || thinking == "disabled"
+	thinkingDisabled := thinking == "disabled"
 	if strings.EqualFold(request.Model, "kimi-k3.1-pro-highspeed") {
 		temperature := 1.0
 		if thinkingDisabled {
 			temperature = 0.6
 		}
 		if request.Temperature != nil && *request.Temperature != temperature {
-			return kimiRequestFieldError(c, "temperature", fmt.Sprintf("temperature must be %g in this thinking mode", temperature))
+			return requestFieldError(c, "temperature", fmt.Sprintf("temperature must be %g in this thinking mode", temperature))
 		}
 		if request.TopP != nil && *request.TopP != 0.95 {
-			return kimiRequestFieldError(c, "top_p", "top_p must be 0.95")
+			return requestFieldError(c, "top_p", "top_p must be 0.95")
 		}
 	}
 
 	if mode := gjson.GetBytes(request.PromptCacheOptions, "mode"); mode.Exists() && mode.String() != "implicit" {
-		return kimiRequestFieldError(c, "prompt_cache_options.mode", "prompt_cache_options.mode must be implicit")
+		return requestFieldError(c, "prompt_cache_options.mode", "prompt_cache_options.mode must be implicit")
 	}
 	if ttl := gjson.GetBytes(request.PromptCacheOptions, "ttl"); ttl.Exists() && ttl.String() != "5m" && ttl.String() != "1h" {
-		return kimiRequestFieldError(c, "prompt_cache_options.ttl", "prompt_cache_options.ttl must be 5m or 1h")
+		return requestFieldError(c, "prompt_cache_options.ttl", "prompt_cache_options.ttl must be 5m or 1h")
 	}
 	// Kimi enables thinking by default, including when its controls are omitted.
 	if tool, ok := request.ToolChoice.(map[string]any); ok && tool["type"] == "function" && !thinkingDisabled {
-		return kimiRequestFieldError(c, "tool_choice", "tool_choice cannot name a function when thinking is enabled")
+		return requestFieldError(c, "tool_choice", "tool_choice cannot name a function when thinking is enabled")
 	}
 	for i := range request.Messages {
 		message := &request.Messages[i]
 		if message.Role == "developer" {
 			field := fmt.Sprintf("messages[%d].role", i)
-			return kimiRequestFieldError(c, field, "the developer role is unsupported; use system instead")
+			return requestFieldError(c, field, "the developer role is unsupported; use system instead")
 		}
 		if message.IsStringContent() {
 			continue
@@ -483,14 +500,38 @@ func validateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) 
 			image := content.GetImageMedia()
 			if image == nil || !(strings.HasPrefix(image.Url, "data:") || strings.HasPrefix(image.Url, "http://") || strings.HasPrefix(image.Url, "https://")) {
 				field := fmt.Sprintf("messages[%d].content", i)
-				return kimiRequestFieldError(c, field, "image_url must be an HTTP(S) URL or a data URL")
+				return requestFieldError(c, field, "image_url must be an HTTP(S) URL or a data URL")
 			}
 		}
 	}
 	return nil
 }
 
-func kimiRequestFieldError(c *gin.Context, field, message string) error {
+func validateSafetyIdentifier(c *gin.Context, identifier json.RawMessage) error {
+	if len(identifier) == 0 {
+		return nil
+	}
+	switch common.GetJsonType(identifier) {
+	case "string", "null":
+		return nil
+	default:
+		return requestFieldError(c, "safety_identifier", "safety_identifier must be a string or null")
+	}
+}
+
+func validateKimiReasoningEffort(c *gin.Context, model, field, effort string) error {
+	if !dto.IsKimiK31Model(model) {
+		return nil
+	}
+	switch effort {
+	case "", "low", "high", "max":
+		return nil
+	default:
+		return requestFieldError(c, field, field+" must be one of: low, high, max")
+	}
+}
+
+func requestFieldError(c *gin.Context, field, message string) error {
 	common.SetContextKey(c, constant.ContextKeyPublicRequestValidationError, true)
 	return types.WithOpenAIError(types.OpenAIError{
 		Message: message,

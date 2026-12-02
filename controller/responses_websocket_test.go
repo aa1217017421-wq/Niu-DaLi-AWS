@@ -242,7 +242,12 @@ func TestResponsesWSRequestRunnerUsesExistingMemoryRateLimit(t *testing.T) {
 	apiError := runner(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "limited", handle)
 	require.NotNil(t, apiError)
 	assert.Equal(t, http.StatusTooManyRequests, apiError.StatusCode)
-	assert.Equal(t, http.StatusText(http.StatusTooManyRequests), apiError.Error())
+	assert.Equal(t, common.MessageWithRequestId("rate limit exceeded", "limited"), apiError.Error())
+	assert.Equal(t, types.ErrorTypeOpenAIError, apiError.GetErrorType())
+	assert.Equal(t, "new_api_error", apiError.ToOpenAIError().Type)
+	assert.True(t, types.IsSkipRetryError(apiError))
+	assert.False(t, types.IsRecordErrorLog(apiError))
+	assert.NotContains(t, apiError.Error(), token.Key)
 	assert.Equal(t, 1, called)
 }
 

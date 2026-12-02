@@ -93,14 +93,7 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter := relayV1Router.Group("")
 		httpRouter.Use(middleware.Distribute())
 
-		// claude related routes
-		// count_tokens is served locally: it validates the request and runs the
-		// local tokenizer without touching upstream or billing, so a client can
-		// size a prompt before paying for a Message.
-		httpRouter.POST("/messages/count_tokens", controller.CountClaudeTokens)
-		httpRouter.POST("/messages", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatClaude)
-		})
+		registerClaudeMessageRoutes(httpRouter)
 
 		// chat related routes
 		httpRouter.POST("/completions", func(c *gin.Context) {
@@ -176,6 +169,20 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter.DELETE("/models/:model", controller.RelayNotImplemented)
 	}
 
+	// Normalize the provider-style prefix before authorization, rate limiting,
+	// and path-aware channel selection so the alias has the canonical contract.
+	anthropicRouter := router.Group("/anthropic/v1")
+	anthropicRouter.Use(func(c *gin.Context) {
+		c.Request.URL.Path = strings.TrimPrefix(c.Request.URL.Path, "/anthropic")
+		c.Request.URL.RawPath = ""
+	})
+	anthropicRouter.Use(middleware.RouteTag("relay"))
+	anthropicRouter.Use(middleware.SystemPerformanceCheck())
+	anthropicRouter.Use(middleware.TokenAuth())
+	anthropicRouter.Use(middleware.ModelRequestRateLimit())
+	anthropicRouter.Use(middleware.Distribute())
+	registerClaudeMessageRoutes(anthropicRouter)
+
 	relayMjRouter := router.Group("/mj")
 	relayMjRouter.Use(middleware.RouteTag("relay"))
 	relayMjRouter.Use(middleware.SystemPerformanceCheck())
@@ -208,6 +215,14 @@ func SetRelayRouter(router *gin.Engine) {
 			controller.Relay(c, types.RelayFormatGemini)
 		})
 	}
+}
+
+func registerClaudeMessageRoutes(router *gin.RouterGroup) {
+	// Token counting validates and tokenizes locally without an upstream call.
+	router.POST("/messages/count_tokens", controller.CountClaudeTokens)
+	router.POST("/messages", func(c *gin.Context) {
+		controller.Relay(c, types.RelayFormatClaude)
+	})
 }
 
 func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {

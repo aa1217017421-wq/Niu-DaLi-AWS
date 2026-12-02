@@ -120,6 +120,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
+	sawChoices := false
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
@@ -129,6 +130,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		}
 		if len(data) > 0 {
+			var chunk dto.ChatCompletionsStreamResponse
+			if common.UnmarshalJsonStr(data, &chunk) == nil && len(chunk.Choices) > 0 {
+				sawChoices = true
+			}
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
 			}
@@ -143,6 +148,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	})
 
 	info.StreamStatus.RequireTerminal()
+	if !sawChoices {
+		info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponseBody), "upstream_error", http.StatusBadGateway)
+		return nil, types.NewOpenAIError(fmt.Errorf("upstream returned an empty stream"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
 
 	// 处理最后的响应
 	shouldSendLastResp := true
