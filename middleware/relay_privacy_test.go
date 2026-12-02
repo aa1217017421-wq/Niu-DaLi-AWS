@@ -436,6 +436,9 @@ func TestKimiChatRequestValidation(t *testing.T) {
 		messages   string
 		field      string
 		valid      bool
+		// forwarded replaces parameters in the expected re-encoded body when
+		// validation canonicalizes the request.
+		forwarded string
 	}{
 		{name: "omitted", model: highspeed, valid: true},
 		{name: "default thinking accepts 1", model: highspeed, parameters: `,"temperature":1,"top_p":0.95`, valid: true},
@@ -443,7 +446,10 @@ func TestKimiChatRequestValidation(t *testing.T) {
 		{name: "thinking enabled rejects 0.6", model: highspeed, parameters: `,"thinking":{"type":"enabled"},"temperature":0.6`, field: "temperature"},
 		{name: "thinking disabled accepts 0.6", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"temperature":0.6,"top_p":0.95`, valid: true},
 		{name: "thinking disabled rejects 1", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"temperature":1`, field: "temperature"},
-		{name: "effort none rejected before sampling", model: highspeed, parameters: `,"thinking":{"type":"enabled"},"reasoning_effort":"none","temperature":0.6`, field: "reasoning_effort"},
+		{name: "effort none conflicts with thinking enabled", model: highspeed, parameters: `,"thinking":{"type":"enabled"},"reasoning_effort":"none","temperature":0.6`, field: "reasoning_effort"},
+		{name: "effort none disables thinking for sampling", model: highspeed, parameters: `,"reasoning_effort":"none","temperature":0.6,"top_p":0.95`, valid: true, forwarded: `,"thinking":{"type":"disabled"},"temperature":0.6,"top_p":0.95`},
+		{name: "effort none rejects thinking-on temperature", model: highspeed, parameters: `,"reasoning_effort":"none","temperature":1`, field: "temperature"},
+		{name: "effort none with thinking disabled", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"reasoning_effort":"none"`, valid: true, forwarded: `,"thinking":{"type":"disabled"}`},
 		{name: "temperature zero in a streaming request", model: highspeed, parameters: `,"stream":true,"thinking":{"type":"disabled"},"temperature":0`, field: "temperature"},
 		{name: "top_p 0.5", model: highspeed, parameters: `,"top_p":0.5`, field: "top_p"},
 		{name: "thinking disabled rejects top_p 1", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"top_p":1`, field: "top_p"},
@@ -454,7 +460,7 @@ func TestKimiChatRequestValidation(t *testing.T) {
 		{name: "named tool with effort", model: "kimi-k3.1-pro", parameters: `,"reasoning_effort":"high","tool_choice":{"type":"function","function":{"name":"lookup"}}`, field: "tool_choice"},
 		{name: "named tool with thinking off", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true},
 		{name: "named tool with standard thinking off", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true},
-		{name: "named tool with effort none rejected", model: "kimi-k3.1-pro", parameters: `,"reasoning_effort":"none","tool_choice":{"type":"function","function":{"name":"lookup"}}`, field: "reasoning_effort"},
+		{name: "named tool with effort none", model: "kimi-k3.1-pro", parameters: `,"reasoning_effort":"none","tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true, forwarded: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`},
 		{name: "automatic tool with high effort preserved", model: highspeed, parameters: `,"thinking":{"type":"enabled","effort":"high"},"tool_choice":"auto"`, valid: true},
 		{name: "explicit cache mode", model: "kimi-k3.1-pro", parameters: `,"prompt_cache_options":{"mode":"explicit"}`, field: "prompt_cache_options.mode"},
 		{name: "implicit cache mode", model: highspeed, parameters: `,"prompt_cache_options":{"mode":"implicit","ttl":"1h"}`, valid: true},
@@ -488,7 +494,11 @@ func TestKimiChatRequestValidation(t *testing.T) {
 				require.NoError(t, err)
 				forwarded, err := common.Marshal(parsed)
 				require.NoError(t, err)
-				assert.JSONEq(t, body, string(forwarded))
+				expected := body
+				if tc.forwarded != "" {
+					expected = fmt.Sprintf(`{"model":%q,"messages":%s%s}`, tc.model, messages, tc.forwarded)
+				}
+				assert.JSONEq(t, expected, string(forwarded))
 				c.Status(http.StatusNoContent)
 			})
 			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
