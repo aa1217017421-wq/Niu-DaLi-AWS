@@ -1030,14 +1030,16 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 	for _, tc := range []struct {
-		name, code            string
-		firstStatus, attempts int
-		success               bool
-		ignored               bool
+		name, code                          string
+		firstStatus, attempts, clientStatus int
+		success                             bool
+		ignored                             bool
 	}{
-		{"business rejection", "context_length_exceeded", 400, 1, false, true},
-		{"credentials rejected as 400", "invalid_api_key", 400, 1, false, false},
-		{"retry succeeds", "server_error", 500, 2, true, false},
+		{"business rejection", "context_length_exceeded", 400, 1, 400, false, true},
+		// The client never sends its key upstream, so a rejected upstream key is
+		// the gateway's account and reaches the client as 503.
+		{"credentials rejected as 400", "invalid_api_key", 400, 1, 503, false, false},
+		{"retry succeeds", "server_error", 500, 2, 200, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
@@ -1072,11 +1074,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}
 			fixture.closeAndWait(t)
 			assert.Equal(t, int64(tc.attempts), attempts.Load())
-			if !tc.success {
-				assert.Equal(t, tc.firstStatus, response.StatusCode)
-			} else {
-				assert.Equal(t, http.StatusOK, response.StatusCode)
-			}
+			assert.Equal(t, tc.clientStatus, response.StatusCode)
 			if tc.ignored {
 				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
 				require.NoError(t, err)

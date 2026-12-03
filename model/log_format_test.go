@@ -199,44 +199,43 @@ func TestLegacyRejectReasonHandlesNullAdminInfo(t *testing.T) {
 	assert.Equal(t, "legacy-value", adminInfo["reject_reason"])
 }
 
-func TestUserKimiLogsKeepUpstreamDiagnosticsPrivate(t *testing.T) {
-	const private = "private-provider https://private.invalid"
-	const other = `{"cache_write_tokens":2048,"status_code":429,"error_code":"private-code","error_type":"private-type","response_model":{"upstream_model":"private-provider"},"po":["private-parameter"],"stream_status":{"status":"error","end_reason":"error","error_count":1,"end_error":"private-message","errors":["private-message"]}}`
+// TestUserErrorLogsHideOnlyUpstreamBalance pins the user view of error logs:
+// Kimi K3.1 errors are shown like any other model's, except that an error about
+// the gateway's account with the upstream (balance, rejected key) becomes the
+// public template.
+func TestUserErrorLogsHideOnlyUpstreamBalance(t *testing.T) {
+	const diagnostic = "status_code=400, messages.content: image could not be read"
+	const other = `{"status_code":400,"error_code":"invalid_request","error_type":"invalid_request_error","stream_status":{"status":"error","end_reason":"error","end_error":"upstream closed"}}`
 	upstreamError := Log{
-		ModelName:         "kimi-k3.1-pro-highspeed",
+		ModelName:         "kimi-k3.1-pro",
 		Type:              LogTypeError,
 		RequestId:         "local-request",
-		UpstreamRequestId: "private-request",
+		UpstreamRequestId: "upstream-request",
 		ChannelId:         17,
 		ChannelName:       "private-provider",
-		Content:           private,
+		Content:           diagnostic,
 		Other:             other,
 	}
-	consume := upstreamError
-	consume.ModelName = "kimi-k3.1-pro"
-	consume.Type = LogTypeConsume
-	consume.Content = "Cache usage"
-	unrelated := upstreamError
-	unrelated.ModelName = "other-model"
+	balance := upstreamError
+	balance.Content = "status_code=403, 用户额度不足, 剩余额度: ¥-0.003830"
+	balance.Other = `{"status_code":403,"error_code":"insufficient_user_quota","error_type":"new_api_error"}`
+	rejectedKey := upstreamError
+	rejectedKey.Content = "status_code=401, Token is invalid or unavailable"
+	rejectedKey.Other = `{"status_code":401}`
 
-	admin := upstreamError
+	admin := balance
 	FormatAdminLogs([]*Log{&admin})
-	assert.Equal(t, private, admin.Content)
-	assert.Equal(t, other, admin.Other)
+	assert.Equal(t, balance.Content, admin.Content, "operators keep the upstream balance error")
 
-	formatUserLogs([]*Log{&upstreamError, &consume, &unrelated}, 0)
+	formatUserLogs([]*Log{&upstreamError, &balance, &rejectedKey}, 0)
 
-	assert.Equal(t, common.PublicRelayFailureMessage("local-request"), upstreamError.Content)
-	assert.Equal(t, "Cache usage", consume.Content)
-	for _, log := range []*Log{&upstreamError, &consume} {
-		assert.Zero(t, log.ChannelId)
-		assert.Empty(t, log.ChannelName)
-		assert.Empty(t, log.UpstreamRequestId)
-		assert.Equal(t, "local-request", log.RequestId)
-		assert.JSONEq(t, `{"cache_write_tokens":2048,"status_code":429,"stream_status":{"status":"error","end_reason":"error","error_count":1}}`, log.Other)
-	}
-	assert.Equal(t, private, unrelated.Content)
-	assert.Equal(t, "private-request", unrelated.UpstreamRequestId)
+	assert.Equal(t, diagnostic, upstreamError.Content)
+	assert.JSONEq(t, other, upstreamError.Other)
+	assert.Equal(t, "upstream-request", upstreamError.UpstreamRequestId)
+	assert.Empty(t, upstreamError.ChannelName)
+	assert.Equal(t, common.PublicRelayFailureMessage("local-request"), balance.Content)
+	assert.JSONEq(t, `{"status_code":403}`, balance.Other)
+	assert.Equal(t, common.PublicRelayFailureMessage("local-request"), rejectedKey.Content)
 }
 
 func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {

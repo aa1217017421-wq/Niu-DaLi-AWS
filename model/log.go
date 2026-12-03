@@ -9,10 +9,10 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
 	"gorm.io/gorm"
@@ -119,25 +119,16 @@ func formatUserLogs(logs []*Log, startIdx int) {
 	for _, log := range logs {
 		log.ChannelName = ""
 		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
-		if !dto.IsKimiK31Model(log.ModelName) {
-			continue
-		}
-
-		log.ChannelId = 0
-		log.UpstreamRequestId = ""
-		if log.Type == LogTypeError {
+		// Error logs record upstream failures. The gateway's account with the
+		// upstream (balance, arrears, API key) is private; every other
+		// diagnostic is the user's to read.
+		if log.Type == LogTypeError && (gjson.Get(log.Other, "status_code").Int() == 401 || common.IsUpstreamAccountError(gjson.Get(log.Other, "error_code").String(), log.Content)) {
 			log.Content = common.PublicRelayFailureMessage(log.RequestId)
-		}
-		if log.Other == "" || log.Other == "{}" {
-			continue
-		}
-		for _, path := range []string{"error_type", "error_code", "response_model", "po", "stream_status.end_error", "stream_status.errors"} {
-			clean, err := sjson.Delete(log.Other, path)
-			if err != nil {
-				log.Other = "{}"
-				break
+			for _, path := range []string{"error_type", "error_code"} {
+				if clean, err := sjson.Delete(log.Other, path); err == nil {
+					log.Other = clean
+				}
 			}
-			log.Other = clean
 		}
 	}
 	assignDisplayLogIds(logs, startIdx)

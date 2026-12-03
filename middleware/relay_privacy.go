@@ -9,7 +9,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -32,18 +31,28 @@ type relayPrivacyWriter struct {
 
 	passthrough    bool
 	passthroughSet bool
+	privacy        *common.UpstreamErrorPrivacy
 }
 
-// errorPassthrough reports whether upstream errors reach the client unchanged.
-// It is resolved once per response, so flipping the option mid-response cannot
+// errorPassthrough reports whether upstream errors reach the client. It is
+// resolved once per response, so flipping the option mid-response cannot
 // produce a half-redacted body.
 func (w *relayPrivacyWriter) errorPassthrough() bool {
 	if !w.passthroughSet {
-		model := common.GetContextKeyString(w.ctx, constant.ContextKeyOriginalModel)
-		w.passthrough = !dto.IsKimiK31Model(model) && common.RelayErrorPassthroughFor(w.ctx.GetHeader)
+		w.passthrough = common.RelayErrorPassthroughFor(w.ctx.GetHeader)
 		w.passthroughSet = true
 	}
 	return w.passthrough
+}
+
+// upstreamErrorPrivacy is what passed-through errors still hide: the channel's
+// upstream addresses and the gateway's balance with that upstream.
+func (w *relayPrivacyWriter) upstreamErrorPrivacy() *common.UpstreamErrorPrivacy {
+	if w.privacy == nil {
+		w.privacy = common.NewUpstreamErrorPrivacy(w.ctx)
+	}
+	w.privacy.CredentialsRejected = w.Status() == http.StatusUnauthorized
+	return w.privacy
 }
 
 // redactErrors is the inverse of the pass-through switch, named for the
@@ -140,7 +149,7 @@ func (w *relayPrivacyWriter) Write(data []byte) (int, error) {
 				break
 			}
 			frame := w.pending.Next(end + delimiter)
-			if _, err := w.ResponseWriter.Write(common.PublicRelaySSE(frame, w.ctx.GetString(common.RequestIdKey), w.redactErrors())); err != nil {
+			if _, err := w.ResponseWriter.Write(common.PublicRelaySSE(frame, w.ctx.GetString(common.RequestIdKey), w.redactErrors(), w.upstreamErrorPrivacy())); err != nil {
 				return 0, err
 			}
 		}
@@ -168,7 +177,7 @@ func (w *relayPrivacyWriter) finish() {
 		// Upstreams sometimes omit the last blank line. Still filter the tail before
 		// flushing; never flush an incomplete frame in the middle of a stream.
 		if w.pending.Len() > 0 && !w.failed {
-			_, _ = w.ResponseWriter.Write(common.PublicRelaySSE(w.pending.Bytes(), w.ctx.GetString(common.RequestIdKey), w.redactErrors()))
+			_, _ = w.ResponseWriter.Write(common.PublicRelaySSE(w.pending.Bytes(), w.ctx.GetString(common.RequestIdKey), w.redactErrors(), w.upstreamErrorPrivacy()))
 		}
 		return
 	}
@@ -203,12 +212,25 @@ func (w *relayPrivacyWriter) writeJSON(body []byte) error {
 		if w.Status() < 400 {
 			w.ResponseWriter.WriteHeader(http.StatusBadGateway)
 		}
+	case w.mode == "error" || (len(body) > 0 && !gjson.ValidBytes(body)):
+		// A non-JSON upstream error under pass-through keeps its own text and
+		// status, apart from upstream addresses and upstream balance details.
+		public, hidden := w.upstreamErrorPrivacy().PassthroughErrorText(body)
+		body = public
+		if hidden {
+			w.hideUpstreamBalanceError()
+			body = w.failureTemplate()
+		}
 	case w.Status() == http.StatusBadRequest && common.GetContextKeyBool(w.ctx, constant.ContextKeyPublicRequestValidationError):
 		body = common.PublicRelayJSON(body, w.ctx.GetString(common.RequestIdKey), false)
 	case passthrough:
-		// Hand the upstream document back with gateway provenance removed. The
-		// upstream status and error text are already on the wire untouched.
-		body = common.PassthroughRelayJSON(body)
+		// Hand the upstream document back with gateway provenance, upstream
+		// addresses and upstream balance details removed.
+		public, hidden := common.PassthroughRelayJSON(body, w.upstreamErrorPrivacy())
+		body = public
+		if hidden {
+			w.hideUpstreamBalanceError()
+		}
 	default:
 		redactErrors := w.Status() < 400 || w.Status() >= 500 || w.ctx.GetInt("channel_id") > 0
 		if w.Status() >= 400 && redactErrors {
@@ -233,6 +255,17 @@ func (w *relayPrivacyWriter) writeJSON(body []byte) error {
 	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
 	_, err := w.ResponseWriter.Write(body)
 	return err
+}
+
+// hideUpstreamBalanceError reports a hidden upstream account error as the
+// service being unavailable: the upstream's 401, 402 or 403 would tell the
+// client its own key or quota is at fault.
+func (w *relayPrivacyWriter) hideUpstreamBalanceError() {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Del("Content-Encoding")
+	if w.Status() >= 400 {
+		w.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+	}
 }
 
 // failureTemplate is the operator-visible placeholder used whenever the real

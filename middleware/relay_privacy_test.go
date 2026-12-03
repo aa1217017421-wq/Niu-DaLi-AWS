@@ -381,47 +381,102 @@ func TestKimiCacheUsageThroughRelayPrivacy(t *testing.T) {
 	}
 }
 
-func TestKimiErrorsKeepUpstreamDiagnosticsPrivate(t *testing.T) {
+// TestRelayErrorPassthroughHidesOnlyUpstreamAddressAndBalance pins what error
+// pass-through still hides, for Kimi K3.1 as for every model: the upstream's
+// addresses and the gateway's account with that upstream (balance, arrears,
+// API key). The client's own parameters, including URLs it sent, its own quota
+// and key errors, and every other diagnostic stay readable.
+func TestRelayErrorPassthroughHidesOnlyUpstreamAddressAndBalance(t *testing.T) {
 	withErrorPassthrough(t)
-	const failure = `{"error":{"type":"rate_limit_error","message":"private-provider https://private.invalid","code":"rate_limit_exceeded"}}`
+	const clientImage = "https://cdn.customer-site.com/cat.png"
+	const requestBody = `{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https:\/\/cdn.customer-site.com\/cat.png"}}]}]}`
+	const diagnostic = `{"error":{"type":"invalid_request_error","code":"invalid_request","param":"messages.content","message":"messages.content: cannot fetch https://cdn.customer-site.com/cat.png via https://ee.upstream-host.cn/v1/fetch (10.0.3.7:8080, gateway gw.upstream-host.cn)"}}`
+	const balance = `{"error":{"type":"new_api_error","code":"insufficient_user_quota","message":"用户额度不足, 剩余额度: ¥-0.003830 (request id: upstream-ref)"}}`
+	const rejectedKey = `{"error":{"type":"nice_api_error","code":"token_unavailable","message":"Token is invalid or unavailable (expired, disabled, or quota exhausted)"}}`
 
 	for _, tc := range []struct {
-		model  string
-		status int
-		stream bool
+		name       string
+		status     int
+		body       string
+		stream     bool
+		text       bool
+		ownQuota   bool
+		noChannel  bool
+		wantStatus int
+		want       []string
+		hidden     []string
 	}{
-		{model: "kimi-k3.1-pro-highspeed", status: http.StatusBadRequest},
-		{model: "kimi-k3.1-pro", stream: true},
+		{
+			name: "diagnostic keeps client parameters", status: http.StatusBadRequest, body: diagnostic, wantStatus: http.StatusBadRequest,
+			want:   []string{"messages.content: cannot fetch " + clientImage, `"param":"messages.content"`, `"code":"invalid_request"`, "invalid_request_error"},
+			hidden: []string{"upstream-host", "10.0.3.7"},
+		},
+		{
+			name: "diagnostic in a stream", stream: true, body: diagnostic, wantStatus: http.StatusOK,
+			want:   []string{"event: error", "cannot fetch " + clientImage},
+			hidden: []string{"upstream-host", "10.0.3.7"},
+		},
+		{
+			name: "upstream balance error", status: http.StatusForbidden, body: balance, wantStatus: http.StatusServiceUnavailable,
+			want:   []string{`"code":"upstream_error"`, "local-request"},
+			hidden: []string{"额度", "¥", "insufficient_user_quota", "upstream-ref"},
+		},
+		{
+			name: "upstream balance error in a stream", stream: true, body: balance, wantStatus: http.StatusOK,
+			want:   []string{"event: error", `"code":"upstream_error"`},
+			hidden: []string{"额度", "¥"},
+		},
+		{
+			name: "non-JSON upstream balance error", status: http.StatusPaymentRequired, text: true, body: "Payment required: account balance is -3.20", wantStatus: http.StatusServiceUnavailable,
+			want:   []string{`"code":"upstream_error"`},
+			hidden: []string{"balance", "-3.20"},
+		},
+		{
+			name: "client's own quota error", status: http.StatusForbidden, ownQuota: true, body: balance, wantStatus: http.StatusForbidden,
+			want: []string{"用户额度不足", "insufficient_user_quota"},
+		},
+		{
+			name: "upstream rejects the gateway's key", status: http.StatusUnauthorized, body: rejectedKey, wantStatus: http.StatusServiceUnavailable,
+			want:   []string{`"code":"upstream_error"`, "local-request"},
+			hidden: []string{"Token is invalid", "token_unavailable"},
+		},
+		{
+			name: "client's own key rejected before routing", status: http.StatusUnauthorized, noChannel: true, body: rejectedKey, wantStatus: http.StatusUnauthorized,
+			want: []string{"Token is invalid", "token_unavailable"},
+		},
 	} {
-		t.Run(tc.model, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			engine := privacyRouter(func(c *gin.Context) {
-				common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
-				common.SetContextKey(c, constant.ContextKeyChannelId, 1)
-				if tc.stream {
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, "kimi-k3.1-pro")
+				if !tc.noChannel {
+					common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+					common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://ee.upstream-host.cn")
+				}
+				if tc.ownQuota {
+					common.SetContextKey(c, constant.ContextKeyRelayErrorOwnQuota, true)
+				}
+				switch {
+				case tc.stream:
 					c.Header("Content-Type", "text/event-stream")
-					_, err := c.Writer.WriteString("event: error\ndata: " + failure + "\n\n")
+					_, err := c.Writer.WriteString("event: error\ndata: " + tc.body + "\n\n")
 					require.NoError(t, err)
 					c.Writer.Flush()
-					return
+				case tc.text:
+					c.Data(tc.status, "text/plain", []byte(tc.body))
+				default:
+					c.Data(tc.status, "application/json", []byte(tc.body))
 				}
-				c.Data(tc.status, "application/json", []byte(failure))
 			})
-			request := httptest.NewRequest(http.MethodPost, "/test", nil)
-			request.Header.Set(common.RelayErrorPassthroughHeader, "true")
-			request.Header.Set(common.RelayErrorPassthroughNoHeader, "false")
 			recorder := httptest.NewRecorder()
-			engine.ServeHTTP(recorder, request)
+			engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(requestBody)))
 
-			if tc.stream {
-				assert.Equal(t, http.StatusOK, recorder.Code)
-				assert.Contains(t, recorder.Body.String(), "event: error")
-			} else {
-				assert.Equal(t, tc.status, recorder.Code)
+			assert.Equal(t, tc.wantStatus, recorder.Code)
+			for _, want := range tc.want {
+				assert.Contains(t, recorder.Body.String(), want)
 			}
-			assert.Contains(t, recorder.Body.String(), "rate_limit_exceeded")
-			assert.Contains(t, recorder.Body.String(), "local-request")
-			assert.NotContains(t, recorder.Body.String(), "private-provider")
-			assert.NotContains(t, recorder.Body.String(), "private.invalid")
+			for _, hidden := range tc.hidden {
+				assert.NotContains(t, recorder.Body.String(), hidden)
+			}
 		})
 	}
 }
@@ -726,7 +781,7 @@ func TestRelayPrivacyHidesErrorDiagnostics(t *testing.T) {
 	assert.Contains(t, string(clean), "resume-id")
 	assert.Contains(t, string(original), "private-worker")
 	multiline := []byte("event: message\r\ndata: {\"usage\":\r\ndata: {\"total_tokens\":7,\"usage_source\":\"private-worker\"}}\r\n\r\n")
-	result := common.PublicRelaySSE(multiline, "request", true)
+	result := common.PublicRelaySSE(multiline, "request", true, nil)
 	assert.NotContains(t, string(result), "private-worker")
 	assert.Contains(t, string(result), "event: message")
 	assert.Contains(t, string(result), `"total_tokens":7`)
@@ -794,7 +849,7 @@ func TestRelayPrivacyLeavesLocalValidationAndPricingIntact(t *testing.T) {
 	engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/api/pricing", nil))
 	assert.JSONEq(t, `{"billing_expr":"customer-price-expression","group_ratio":1}`, recorder.Body.String())
 	for _, frame := range []string{"event: error\ndata: private-worker secret\n\n", "event: error\ndata: {\"message\":\"private-worker secret\"}\n\n"} {
-		clean := common.PublicRelaySSE([]byte(frame), "local-request", true)
+		clean := common.PublicRelaySSE([]byte(frame), "local-request", true, nil)
 		assert.NotContains(t, string(clean), "private-worker")
 		assert.NotContains(t, string(clean), "secret")
 		assert.Contains(t, string(clean), "local-request")

@@ -110,7 +110,10 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			startTime = time.Now()
 		}
 		useTimeSeconds := int(time.Since(startTime).Seconds())
-		model.RecordErrorLog(c, userId, channelError.ChannelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+		// Keep the client's own parameters readable; only upstream addresses are
+		// masked. Users' log views hide upstream balance errors separately.
+		content := fmt.Sprintf("status_code=%d, %s", err.StatusCode, common.NewUpstreamErrorPrivacy(c).MaskAddresses(err.Error()))
+		model.RecordErrorLog(c, userId, channelError.ChannelId, modelName, tokenName, content, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 	}
 	return disableScheduled
 }

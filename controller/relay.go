@@ -91,17 +91,28 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			// The relay privacy writer masks upstream addresses and balance details
+			// in HTTP errors, so they carry the unmasked message: the client's own
+			// parameters stay readable. Realtime errors bypass that writer.
+			code := newAPIError.GetErrorCode()
+			if newAPIError.GetErrorType() == types.ErrorTypeNewAPIError && (code == types.ErrorCodeInsufficientUserQuota || code == types.ErrorCodePreConsumeTokenQuotaFailed) {
+				common.SetContextKey(c, constant.ContextKeyRelayErrorOwnQuota, true)
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, newAPIError.ToOpenAIError())
 			case types.RelayFormatClaude:
+				claudeError := newAPIError.ToClaudeError()
+				claudeError.Message = newAPIError.Error()
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(),
+					"error": claudeError,
 				})
 			default:
+				openAIError := newAPIError.ToOpenAIError()
+				openAIError.Message = newAPIError.Error()
 				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(),
+					"error": openAIError,
 				})
 			}
 		}

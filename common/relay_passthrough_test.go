@@ -32,9 +32,9 @@ func TestRelayErrorPassthroughFor(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name           string
-		global         bool
-		headers        map[string]string
+		name            string
+		global          bool
+		headers         map[string]string
 		wantPassthrough bool
 	}{
 		{"default is pass-through", true, nil, true},
@@ -70,7 +70,8 @@ func TestRelayErrorPassthroughFor(t *testing.T) {
 func TestPassthroughRelayJSONKeepsUpstreamDiagnostics(t *testing.T) {
 	original := []byte(`{"error":{"type":"invalid_request_error","message":"upstream said no","metadata":{"hint":"keep"}},"channel_name":"private-provider","upstream_url":"https://private.invalid","system_fingerprint":"private-fingerprint","usage":{"cost":0.4},"usage_source":"private-worker"}`)
 
-	clean := PassthroughRelayJSON(original)
+	clean, hidden := PassthroughRelayJSON(original, nil)
+	require.False(t, hidden)
 	require.Contains(t, string(clean), "upstream said no")
 	require.Contains(t, string(clean), "invalid_request_error")
 	require.Contains(t, string(clean), "keep")
