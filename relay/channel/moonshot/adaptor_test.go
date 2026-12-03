@@ -332,7 +332,7 @@ func TestConvertOpenAIRequestOtherMoonshotModelKeepsTemperature(t *testing.T) {
 	require.Equal(t, 0.7, *convertedRequest.Temperature)
 }
 
-func TestKimiInlinesRemoteImages(t *testing.T) {
+func TestKimiInlinesRemoteMedia(t *testing.T) {
 	fetch := system_setting.GetFetchSetting()
 	previous := *fetch
 	maxDownloadMB := constant.MaxFileDownloadMB
@@ -344,9 +344,15 @@ func TestKimiInlinesRemoteImages(t *testing.T) {
 
 	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
 	require.NoError(t, err)
+	video := []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
 	downloads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		downloads++
+		if r.URL.Path == "/clip.mp4" {
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(video)
+			return
+		}
 		if r.URL.Path == "/page" {
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte("<html></html>"))
@@ -392,7 +398,19 @@ func TestKimiInlinesRemoteImages(t *testing.T) {
 		{
 			name:      "non-image response",
 			content:   `[{"type":"image_url","image_url":{"url":"` + server.URL + `/page"}}]`,
-			err:       "not an image",
+			err:       "not image",
+			downloads: 1,
+		},
+		{
+			name:      "object video",
+			content:   `[{"type":"text","text":"what happens?"},{"type":"video_url","video_url":{"url":"` + server.URL + `/clip.mp4"}}]`,
+			want:      `[{"type":"text","text":"what happens?"},{"type":"video_url","video_url":{"url":"data:video/mp4;base64,` + base64.StdEncoding.EncodeToString(video) + `"}}]`,
+			downloads: 1,
+		},
+		{
+			name:      "video URL that returns an image",
+			content:   `[{"type":"video_url","video_url":{"url":"` + imageURL + `"}}]`,
+			err:       "not video",
 			downloads: 1,
 		},
 	}

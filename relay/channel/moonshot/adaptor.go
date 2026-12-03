@@ -1,12 +1,12 @@
 package moonshot
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -224,7 +224,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err := helper.ValidateKimiChatRequest(c, request); err != nil {
 		return nil, kitreasoning.AsClientError(err)
 	}
-	if err := inlineRemoteImages(c, request); err != nil {
+	if err := inlineRemoteMedia(c, request); err != nil {
 		return nil, kitreasoning.AsClientError(err)
 	}
 	if info != nil && info.SupportStreamOptions && info.IsStream {
@@ -236,25 +236,25 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	return request, nil
 }
 
-// inlineRemoteImages replaces http(s) image_url parts with base64 data URLs.
-// Moonshot's Chat API accepts images only as data URLs or ms:// file IDs and
-// rejects web URLs with "unsupported image url", so the gateway downloads them
-// through the SSRF-protected file service.
-func inlineRemoteImages(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+// inlineRemoteMedia replaces http(s) image_url and video_url parts with base64
+// data URLs. Moonshot's Chat API accepts media only as data URLs or ms:// file
+// IDs and rejects web URLs ("unsupported image url" / "unsupported video url"),
+// so the gateway downloads them through the SSRF-protected file service.
+func inlineRemoteMedia(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
 	for i := range request.Messages {
 		message := &request.Messages[i]
-		hasWebImage := slices.ContainsFunc(message.ParseContent(), func(part dto.MediaContent) bool {
-			image := part.GetImageMedia()
-			return image != nil && image.IsRemoteImage()
-		})
-		if !hasWebImage {
+		if message.Content == nil || message.IsStringContent() {
 			continue
 		}
 		// Edit the generic JSON form: ParseContent would drop fields such as
-		// cache_control, and Content may hold client JSON or converted parts.
+		// cache_control and object-form video_url parts, and Content may hold
+		// client JSON or converted parts.
 		raw, err := common.Marshal(message.Content)
 		if err != nil {
 			return err
+		}
+		if !bytes.Contains(raw, []byte("://")) {
+			continue
 		}
 		var parts []any
 		if err := common.Unmarshal(raw, &parts); err != nil {
@@ -263,30 +263,39 @@ func inlineRemoteImages(c *gin.Context, request *dto.GeneralOpenAIRequest) error
 		inlined := false
 		for _, item := range parts {
 			part, _ := item.(map[string]any)
-			if part == nil || part["type"] != dto.ContentTypeImageURL {
+			partType, _ := part["type"].(string)
+			var mimeFamily string
+			switch partType {
+			case dto.ContentTypeImageURL:
+				mimeFamily = "image/"
+			case dto.ContentTypeVideoUrl:
+				mimeFamily = "video/"
+			default:
 				continue
 			}
-			url, _ := part["image_url"].(string)
-			image, _ := part["image_url"].(map[string]any)
-			if image != nil {
-				url, _ = image["url"].(string)
+			// The media sits under a key named after the part type, as a URL
+			// string or an object with a url field.
+			url, _ := part[partType].(string)
+			media, _ := part[partType].(map[string]any)
+			if media != nil {
+				url, _ = media["url"].(string)
 			}
 			scheme, _, _ := strings.Cut(url, "://")
 			if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
 				continue
 			}
-			data, mimeType, err := service.GetBase64Data(c, types.NewURLFileSource(url), "inline image_url for Moonshot")
+			data, mimeType, err := service.GetBase64Data(c, types.NewURLFileSource(url), "inline "+partType+" for Moonshot")
 			if err != nil {
-				return fmt.Errorf("image_url could not be downloaded: %w", err)
+				return fmt.Errorf("%s could not be downloaded: %w", partType, err)
 			}
-			if !strings.HasPrefix(mimeType, "image/") {
-				return fmt.Errorf("image_url %s returned %s, not an image", url, mimeType)
+			if !strings.HasPrefix(mimeType, mimeFamily) {
+				return fmt.Errorf("%s %s returned %s, not %s", partType, url, mimeType, strings.TrimSuffix(mimeFamily, "/"))
 			}
 			dataURL := "data:" + mimeType + ";base64," + data
-			if image != nil {
-				image["url"] = dataURL
+			if media != nil {
+				media["url"] = dataURL
 			} else {
-				part["image_url"] = dataURL
+				part[partType] = dataURL
 			}
 			inlined = true
 		}
