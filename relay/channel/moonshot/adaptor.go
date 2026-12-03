@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -223,6 +224,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err := helper.ValidateKimiChatRequest(c, request); err != nil {
 		return nil, kitreasoning.AsClientError(err)
 	}
+	if err := inlineRemoteImages(c, request); err != nil {
+		return nil, kitreasoning.AsClientError(err)
+	}
 	if info != nil && info.SupportStreamOptions && info.IsStream {
 		request.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
 	}
@@ -230,6 +234,69 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		request.Temperature = common.GetPointer[float64](1.0)
 	}
 	return request, nil
+}
+
+// inlineRemoteImages replaces http(s) image_url parts with base64 data URLs.
+// Moonshot's Chat API accepts images only as data URLs or ms:// file IDs and
+// rejects web URLs with "unsupported image url", so the gateway downloads them
+// through the SSRF-protected file service.
+func inlineRemoteImages(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+	for i := range request.Messages {
+		message := &request.Messages[i]
+		hasWebImage := slices.ContainsFunc(message.ParseContent(), func(part dto.MediaContent) bool {
+			image := part.GetImageMedia()
+			return image != nil && image.IsRemoteImage()
+		})
+		if !hasWebImage {
+			continue
+		}
+		// Edit the generic JSON form: ParseContent would drop fields such as
+		// cache_control, and Content may hold client JSON or converted parts.
+		raw, err := common.Marshal(message.Content)
+		if err != nil {
+			return err
+		}
+		var parts []any
+		if err := common.Unmarshal(raw, &parts); err != nil {
+			continue
+		}
+		inlined := false
+		for _, item := range parts {
+			part, _ := item.(map[string]any)
+			if part == nil || part["type"] != dto.ContentTypeImageURL {
+				continue
+			}
+			url, _ := part["image_url"].(string)
+			image, _ := part["image_url"].(map[string]any)
+			if image != nil {
+				url, _ = image["url"].(string)
+			}
+			scheme, _, _ := strings.Cut(url, "://")
+			if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+				continue
+			}
+			data, mimeType, err := service.GetBase64Data(c, types.NewURLFileSource(url), "inline image_url for Moonshot")
+			if err != nil {
+				return fmt.Errorf("image_url could not be downloaded: %w", err)
+			}
+			if !strings.HasPrefix(mimeType, "image/") {
+				return fmt.Errorf("image_url %s returned %s, not an image", url, mimeType)
+			}
+			dataURL := "data:" + mimeType + ";base64," + data
+			if image != nil {
+				image["url"] = dataURL
+			} else {
+				part["image_url"] = dataURL
+			}
+			inlined = true
+		}
+		if inlined {
+			// SetNullContent also clears the parsed copy that still holds the web URL.
+			message.SetNullContent()
+			message.Content = parts
+		}
+	}
+	return nil
 }
 
 func getUpstreamModelName(info *relaycommon.RelayInfo, fallback string) string {

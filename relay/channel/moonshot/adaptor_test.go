@@ -1,6 +1,7 @@
 package moonshot
 
 import (
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,8 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -327,4 +330,100 @@ func TestConvertOpenAIRequestOtherMoonshotModelKeepsTemperature(t *testing.T) {
 	require.True(t, ok)
 	require.NotNil(t, convertedRequest.Temperature)
 	require.Equal(t, 0.7, *convertedRequest.Temperature)
+}
+
+func TestKimiInlinesRemoteImages(t *testing.T) {
+	fetch := system_setting.GetFetchSetting()
+	previous := *fetch
+	maxDownloadMB := constant.MaxFileDownloadMB
+	t.Cleanup(func() { *fetch = previous; constant.MaxFileDownloadMB = maxDownloadMB; service.InitHttpClient() })
+	fetch.AllowPrivateIp = true
+	fetch.AllowedPorts = []string{"1-65535"}
+	constant.MaxFileDownloadMB = 1
+	service.InitHttpClient()
+
+	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+	require.NoError(t, err)
+	downloads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloads++
+		if r.URL.Path == "/page" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html></html>"))
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png)
+	}))
+	t.Cleanup(server.Close)
+	imageURL := server.URL + "/red.png"
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "kimi-k3.1-pro"}}
+	newContext := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		return c
+	}
+
+	tests := []struct {
+		name      string
+		content   string
+		want      string
+		err       string
+		downloads int
+	}{
+		{
+			name:      "object image keeps detail and text cache control",
+			content:   `[{"type":"text","text":"color?","cache_control":{"type":"ephemeral"}},{"type":"image_url","image_url":{"url":"` + imageURL + `","detail":"low"}}]`,
+			want:      `[{"type":"text","text":"color?","cache_control":{"type":"ephemeral"}},{"type":"image_url","image_url":{"url":"` + dataURL + `","detail":"low"}}]`,
+			downloads: 1,
+		},
+		{
+			name:      "string image",
+			content:   `[{"type":"image_url","image_url":"` + imageURL + `"}]`,
+			want:      `[{"type":"image_url","image_url":"` + dataURL + `"}]`,
+			downloads: 1,
+		},
+		{
+			name:    "data URL untouched",
+			content: `[{"type":"image_url","image_url":{"url":"` + dataURL + `"}}]`,
+			want:    `[{"type":"image_url","image_url":{"url":"` + dataURL + `"}}]`,
+		},
+		{
+			name:      "non-image response",
+			content:   `[{"type":"image_url","image_url":{"url":"` + server.URL + `/page"}}]`,
+			err:       "not an image",
+			downloads: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			downloads = 0
+			var request dto.GeneralOpenAIRequest
+			require.NoError(t, common.UnmarshalJsonStr(`{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":`+tt.content+`}]}`, &request))
+			converted, err := (&Adaptor{}).ConvertOpenAIRequest(newContext(), info, &request)
+			assert.Equal(t, tt.downloads, downloads)
+			if tt.err != "" {
+				var clientErr *kitreasoning.ClientError
+				require.ErrorAs(t, err, &clientErr)
+				assert.Contains(t, err.Error(), tt.err)
+				return
+			}
+			require.NoError(t, err)
+			content, err := common.Marshal(converted.(*dto.GeneralOpenAIRequest).Messages[0].Content)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(content))
+		})
+	}
+
+	t.Run("private address blocked before fetching", func(t *testing.T) {
+		fetch.AllowPrivateIp = false
+		t.Cleanup(func() { fetch.AllowPrivateIp = true })
+		downloads = 0
+		var request dto.GeneralOpenAIRequest
+		require.NoError(t, common.UnmarshalJsonStr(`{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"`+imageURL+`"}}]}]}`, &request))
+		_, err := (&Adaptor{}).ConvertOpenAIRequest(newContext(), info, &request)
+		require.Error(t, err)
+		assert.Zero(t, downloads)
+	})
 }
