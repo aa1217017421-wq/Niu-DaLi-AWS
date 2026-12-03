@@ -187,12 +187,13 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 					}
 					mediaMessages = append(mediaMessages, message)
 				case "image":
-					imageData := fmt.Sprintf("data:%s;base64,%s", mediaMsg.Source.MediaType, mediaMsg.Source.Data)
-					mediaMessage := dto.MediaContent{
-						Type:     "image_url",
-						ImageUrl: &dto.MessageImageUrl{Url: imageData},
+					// URL sources stay links; base64 sources become data URLs.
+					if imageURL := claudeSourceURL(mediaMsg.Source); imageURL != "" {
+						mediaMessages = append(mediaMessages, dto.MediaContent{
+							Type:     "image_url",
+							ImageUrl: &dto.MessageImageUrl{Url: imageURL},
+						})
 					}
-					mediaMessages = append(mediaMessages, mediaMessage)
 				case "tool_use":
 					toolCall := dto.ToolCallRequest{
 						ID:   mediaMsg.Id,

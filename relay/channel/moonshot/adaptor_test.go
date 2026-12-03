@@ -416,6 +416,23 @@ func TestKimiInlinesRemoteImages(t *testing.T) {
 		})
 	}
 
+	t.Run("Messages image URL", func(t *testing.T) {
+		downloads = 0
+		claudeInfo := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://vendor.example/", UpstreamModelName: "kimi-k3.1-pro"}}
+		converted, err := (&Adaptor{}).ConvertClaudeRequest(newContext(), claudeInfo, &dto.ClaudeRequest{
+			Model: "kimi-k3.1-pro", MaxTokens: common.GetPointer[uint](64),
+			Messages: []dto.ClaudeMessage{{Role: "user", Content: []dto.ClaudeMediaMessage{
+				{Type: "image", Source: &dto.ClaudeMessageSource{Type: "url", Url: imageURL}},
+			}}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, downloads)
+		content, err := common.Marshal(converted.(*dto.GeneralOpenAIRequest).Messages[0].Content)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), `"url":"`+dataURL+`"`)
+		assert.NotContains(t, string(content), imageURL)
+	})
+
 	t.Run("private address blocked before fetching", func(t *testing.T) {
 		fetch.AllowPrivateIp = false
 		t.Cleanup(func() { fetch.AllowPrivateIp = true })

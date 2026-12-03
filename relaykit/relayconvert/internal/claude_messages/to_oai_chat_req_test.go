@@ -109,6 +109,52 @@ func TestClaudeMessagesRequestToOpenAIChatToolResultContent(t *testing.T) {
 	}
 }
 
+func TestClaudeMessagesRequestToOpenAIChatUserImages(t *testing.T) {
+	const imageData = "iVBORw0KGgo="
+	tests := []struct {
+		name   string
+		source *dto.ClaudeMessageSource
+		want   string
+	}{
+		{
+			name:   "base64 source becomes data URL",
+			source: &dto.ClaudeMessageSource{Type: "base64", MediaType: "image/png", Data: imageData},
+			want:   "data:image/png;base64," + imageData,
+		},
+		{
+			name:   "url source stays a link",
+			source: &dto.ClaudeMessageSource{Type: "url", Url: "https://example.com/cat.png"},
+			want:   "https://example.com/cat.png",
+		},
+		{
+			name:   "data URL in data is kept",
+			source: &dto.ClaudeMessageSource{Type: "base64", MediaType: "image/png", Data: "data:image/jpeg;base64," + imageData},
+			want:   "data:image/jpeg;base64," + imageData,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+				Model:     "claude-test",
+				MaxTokens: lo.ToPtr(uint(64)),
+				Messages: []dto.ClaudeMessage{{Role: "user", Content: []dto.ClaudeMediaMessage{
+					{Type: "text", Text: lo.ToPtr("what is this?")},
+					{Type: "image", Source: tt.source},
+				}}},
+			}, &convmeta.Values{})
+			require.NoError(t, err)
+
+			require.Len(t, got.Messages, 1)
+			parts := got.Messages[0].ParseContent()
+			require.Len(t, parts, 2)
+			assert.Equal(t, "what is this?", parts[0].Text)
+			assert.Equal(t, dto.ContentTypeImageURL, parts[1].Type)
+			require.NotNil(t, parts[1].GetImageMedia())
+			assert.Equal(t, tt.want, parts[1].GetImageMedia().Url)
+		})
+	}
+}
+
 func TestClaudeMessagesRequestToOpenAIChatKeepsParallelToolResultsContiguous(t *testing.T) {
 	const dataURL = "data:image/png;base64,iVBORw0KGgo="
 	got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
