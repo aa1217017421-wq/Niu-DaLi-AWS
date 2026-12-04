@@ -8,17 +8,16 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 
 	"fmt"
 	"time"
@@ -74,11 +73,18 @@ func (creds Credentials) ValidateUserCredentials() error {
 	return nil
 }
 
-// refreshUserAccessToken trades a gcloud refresh token for an access token.
-// Errors carry Google's error code and description, never the credentials.
-func refreshUserAccessToken(client *http.Client, creds Credentials) (string, error) {
+// refreshUserAccessToken trades a gcloud refresh token for an access token. Like
+// the service-account exchange it goes through the channel proxy only and
+// always verifies the certificate. Errors carry Google's error code and
+// description, never the credentials. Without an expires_in field the token is
+// assumed to last one hour, Google's documented lifetime.
+func refreshUserAccessToken(creds Credentials, proxy string) (string, time.Duration, error) {
 	if err := creds.ValidateUserCredentials(); err != nil {
-		return "", err
+		return "", 0, err
+	}
+	client, err := service.GetHttpClientWithProxy(proxy)
+	if err != nil {
+		return "", 0, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
@@ -87,69 +93,96 @@ func refreshUserAccessToken(client *http.Client, creds Credentials) (string, err
 	data.Set("refresh_token", creds.RefreshToken)
 	resp, err := client.PostForm(googleOAuthTokenURL, data)
 	if err != nil {
-		return "", fmt.Errorf("failed to refresh user access token: %w", err)
+		return "", 0, fmt.Errorf("failed to refresh user access token: %w", err)
 	}
 	defer resp.Body.Close()
 	var result struct {
-		AccessToken      string `json:"access_token"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
+		AccessToken      string  `json:"access_token"`
+		ExpiresIn        float64 `json:"expires_in"`
+		Error            string  `json:"error"`
+		ErrorDescription string  `json:"error_description"`
 	}
 	if err := common.DecodeJson(resp.Body, &result); err != nil {
-		return "", fmt.Errorf("failed to decode token response (status %d): %w", resp.StatusCode, err)
+		return "", 0, fmt.Errorf("failed to decode token response (status %d): %w", resp.StatusCode, err)
 	}
 	if result.AccessToken == "" {
-		return "", fmt.Errorf("failed to refresh user access token (status %d): %s: %s", resp.StatusCode, result.Error, result.ErrorDescription)
+		return "", 0, fmt.Errorf("failed to refresh user access token (status %d): %s: %s", resp.StatusCode, result.Error, result.ErrorDescription)
 	}
-	return result.AccessToken, nil
+	lifetime := time.Hour
+	if result.ExpiresIn > 0 {
+		lifetime = time.Duration(result.ExpiresIn) * time.Second
+	}
+	return result.AccessToken, lifetime, nil
 }
 
-// accessTokenTTL keeps cached access tokens well inside Google's one-hour
-// token lifetime.
-const accessTokenTTL = 30 * time.Minute
+// accessTokenRefreshMargin is how long before Google's expiry a cached token
+// is replaced, so a request never starts with a token about to expire.
+const accessTokenRefreshMargin = 5 * time.Minute
 
 type cachedAccessToken struct {
 	token     string
+	identity  string
 	expiresAt time.Time
 }
 
-// accessTokens caches access tokens by a hash of the credential JSON, so a key
-// that is edited, deleted or moved to another index never reuses another
-// credential's token.
-var accessTokens sync.Map
+var (
+	// accessTokens holds one entry per channel key slot (channel id, plus the
+	// key index on multi-key channels).
+	accessTokens       sync.Map
+	accessTokenFlights singleflight.Group
+	// fetchAccessToken is replaced in tests.
+	fetchAccessToken = requestAccessToken
+)
 
 func getAccessToken(a *Adaptor, info *relaycommon.RelayInfo) (string, error) {
-	sum := sha256.Sum256([]byte(info.ApiKey))
-	cacheKey := hex.EncodeToString(sum[:])
-	if cached, ok := accessTokens.Load(cacheKey); ok {
-		entry := cached.(cachedAccessToken)
-		if time.Now().Before(entry.expiresAt) {
-			return entry.token, nil
-		}
+	cacheKey := fmt.Sprintf("%d", info.ChannelId)
+	if info.ChannelIsMultiKey {
+		cacheKey = fmt.Sprintf("%d-%d", info.ChannelId, info.ChannelMultiKeyIndex)
 	}
-
-	var newToken string
-	if a.AccountCredentials.Type == CredentialTypeAuthorizedUser {
-		client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
-		if err != nil {
-			return "", fmt.Errorf("new proxy http client failed: %w", err)
+	creds := a.AccountCredentials
+	// A replaced, edited or moved key must not reuse another credential's
+	// token. User credentials have no key ID, so the hash of the credential
+	// JSON identifies them too.
+	sum := sha256.Sum256([]byte(info.ApiKey))
+	identity := creds.ClientEmail + "\x00" + creds.PrivateKeyID + "\x00" + hex.EncodeToString(sum[:])
+	if token, ok := loadAccessToken(cacheKey, identity); ok {
+		return token, nil
+	}
+	proxy := info.ChannelSetting.Proxy
+	value, err, _ := accessTokenFlights.Do(cacheKey+"\x00"+identity, func() (any, error) {
+		// A flight that finished just before this one may have stored a token.
+		if token, ok := loadAccessToken(cacheKey, identity); ok {
+			return token, nil
 		}
-		newToken, err = refreshUserAccessToken(client, a.AccountCredentials)
+		token, lifetime, err := fetchAccessToken(creds, proxy)
 		if err != nil {
 			return "", err
 		}
-	} else {
-		signedJWT, err := createSignedJWT(a.AccountCredentials.ClientEmail, a.AccountCredentials.PrivateKey)
-		if err != nil {
-			return "", fmt.Errorf("failed to create signed JWT: %w", err)
+		if lifetime > accessTokenRefreshMargin {
+			accessTokens.Store(cacheKey, cachedAccessToken{
+				token:     token,
+				identity:  identity,
+				expiresAt: time.Now().Add(lifetime - accessTokenRefreshMargin),
+			})
 		}
-		newToken, err = exchangeJwtForAccessToken(signedJWT, info)
-		if err != nil {
-			return "", fmt.Errorf("failed to exchange JWT for access token: %w", err)
-		}
+		return token, nil
+	})
+	if err != nil {
+		return "", err
 	}
-	accessTokens.Store(cacheKey, cachedAccessToken{token: newToken, expiresAt: time.Now().Add(accessTokenTTL)})
-	return newToken, nil
+	return value.(string), nil
+}
+
+func loadAccessToken(cacheKey, identity string) (string, bool) {
+	value, ok := accessTokens.Load(cacheKey)
+	if !ok {
+		return "", false
+	}
+	entry := value.(cachedAccessToken)
+	if entry.identity != identity || !time.Now().Before(entry.expiresAt) {
+		return "", false
+	}
+	return entry.token, true
 }
 
 func createSignedJWT(email, privateKeyPEM string) (string, error) {
@@ -193,81 +226,63 @@ func createSignedJWT(email, privateKeyPEM string) (string, error) {
 	return signedToken, nil
 }
 
-func exchangeJwtForAccessToken(signedJWT string, info *relaycommon.RelayInfo) (string, error) {
-
-	authURL := "https://www.googleapis.com/oauth2/v4/token"
-	data := url.Values{}
-	data.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
-	data.Set("assertion", signedJWT)
-
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
-	if err != nil {
-		return "", fmt.Errorf("new proxy http client failed: %w", err)
-	}
-
-	resp, err := client.PostForm(authURL, data)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
-	}
-
-	if accessToken, ok := result["access_token"].(string); ok {
-		return accessToken, nil
-	}
-
-	return "", fmt.Errorf("failed to get access token: %v", result)
+func AcquireAccessToken(creds Credentials, proxy string) (string, error) {
+	token, _, err := requestAccessToken(creds, proxy)
+	return token, err
 }
 
-func AcquireAccessToken(creds Credentials, proxy string) (string, error) {
+// requestAccessToken fetches an access token: gcloud user credentials refresh
+// their token, and a service account signs a JWT and exchanges it. It returns
+// the token and how long Google says it lasts.
+func requestAccessToken(creds Credentials, proxy string) (string, time.Duration, error) {
 	if creds.Type == CredentialTypeAuthorizedUser {
-		client, err := service.GetHttpClientWithProxySettings(proxy, dto.ChannelSettings{})
-		if err != nil {
-			return "", fmt.Errorf("new proxy http client failed: %w", err)
-		}
-		return refreshUserAccessToken(client, creds)
+		return refreshUserAccessToken(creds, proxy)
 	}
 	signedJWT, err := createSignedJWT(creds.ClientEmail, creds.PrivateKey)
 	if err != nil {
-		return "", fmt.Errorf("failed to create signed JWT: %w", err)
+		return "", 0, fmt.Errorf("failed to create signed JWT: %w", err)
 	}
-	return exchangeJwtForAccessTokenWithProxy(signedJWT, proxy)
+	token, lifetime, err := exchangeJwtForAccessToken(signedJWT, proxy)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to exchange JWT for access token: %w", err)
+	}
+	return token, lifetime, nil
 }
 
-func exchangeJwtForAccessTokenWithProxy(signedJWT string, proxy string) (string, error) {
+// exchangeJwtForAccessToken trades a signed service-account JWT for an access
+// token at Google's OAuth endpoint. It goes through the channel proxy only and
+// always verifies the certificate; the channel's TLS setting does not apply.
+// Without an expires_in field the token is assumed to last one hour, Google's
+// documented lifetime.
+func exchangeJwtForAccessToken(signedJWT string, proxy string) (string, time.Duration, error) {
 	authURL := "https://www.googleapis.com/oauth2/v4/token"
 	data := url.Values{}
 	data.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
 	data.Set("assertion", signedJWT)
 
-	var client *http.Client
-	var err error
-	if proxy != "" {
-		client, err = service.GetHttpClientWithProxy(proxy)
-		if err != nil {
-			return "", fmt.Errorf("new proxy http client failed: %w", err)
-		}
-	} else {
-		client = service.GetHttpClient()
+	client, err := service.GetHttpClientWithProxy(proxy)
+	if err != nil {
+		return "", 0, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
 	resp, err := client.PostForm(authURL, data)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
+		return "", 0, err
 	}
 
-	if accessToken, ok := result["access_token"].(string); ok {
-		return accessToken, nil
+	accessToken, ok := result["access_token"].(string)
+	if !ok {
+		return "", 0, fmt.Errorf("failed to get access token: %v", result)
 	}
-	return "", fmt.Errorf("failed to get access token: %v", result)
+	lifetime := time.Hour
+	if seconds, ok := result["expires_in"].(float64); ok && seconds > 0 {
+		lifetime = time.Duration(seconds) * time.Second
+	}
+	return accessToken, lifetime, nil
 }

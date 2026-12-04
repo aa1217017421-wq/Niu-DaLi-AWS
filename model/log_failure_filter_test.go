@@ -90,20 +90,20 @@ func TestLogFailureFilterDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Create(&fixtures).Error)
 
 			// List counts and pagination must include failures before applying LIMIT.
-			logs, total, err := GetAllLogs(LogTypeError, 0, 0, "", "", "", 0, 2, 0, "", "", "")
+			logs, total, err := GetAllLogs(LogFilter{Type: LogTypeError}, 0, 2)
 			require.NoError(t, err)
 			assert.EqualValues(t, 4, total)
 			require.Len(t, logs, 2)
 			assert.Equal(t, "other-user", logs[0].RequestId)
 			assert.Equal(t, "timeout", logs[1].RequestId)
-			logs, total, err = GetAllLogs(LogTypeError, 0, 0, "", "", "", 2, 2, 0, "", "", "")
+			logs, total, err = GetAllLogs(LogFilter{Type: LogTypeError}, 2, 2)
 			require.NoError(t, err)
 			assert.EqualValues(t, 4, total)
 			require.Len(t, logs, 2)
 			assert.Equal(t, "client-gone", logs[0].RequestId)
 			assert.Equal(t, "http-error", logs[1].RequestId)
 
-			logs, total, err = GetUserLogs(100, LogTypeError, 0, 0, "", "", 0, 20, "", "", "")
+			logs, total, err = GetUserLogs(100, LogFilter{Type: LogTypeError}, 0, 20)
 			require.NoError(t, err)
 			assert.EqualValues(t, 3, total)
 			require.Len(t, logs, 3)
@@ -114,7 +114,7 @@ func TestLogFailureFilterDatabaseMatrix(t *testing.T) {
 			assert.Contains(t, logs[1].Other, "client_gone")
 			assert.Equal(t, LogTypeConsume, logs[1].Type)
 
-			logs, total, err = GetAllLogs(LogTypeError, 1700000001, 1700000002, "filter-model", "filter-user", "filter-token", 0, 20, 0, "filter-group", "client-gone", "")
+			logs, total, err = GetAllLogs(LogFilter{Type: LogTypeError, StartTimestamp: 1700000001, EndTimestamp: 1700000002, ModelName: "filter-model", Username: "filter-user", TokenName: "filter-token", Group: "filter-group", RequestId: "client-gone"}, 0, 20)
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, total)
 			require.Len(t, logs, 1)
@@ -124,7 +124,7 @@ func TestLogFailureFilterDatabaseMatrix(t *testing.T) {
 				logType int
 				total   int64
 			}{{LogTypeConsume, 7}, {LogTypeUnknown, 9}, {LogTypeSystem, 1}} {
-				logs, total, err = GetUserLogs(100, tc.logType, 0, 0, "", "", 0, 20, "", "", "")
+				logs, total, err = GetUserLogs(100, LogFilter{Type: tc.logType}, 0, 20)
 				require.NoError(t, err)
 				assert.Equal(t, tc.total, total)
 				assert.Len(t, logs, int(tc.total))
