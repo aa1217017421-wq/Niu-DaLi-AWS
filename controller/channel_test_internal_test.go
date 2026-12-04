@@ -491,7 +491,7 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
-	require.Contains(t, recorder.Body.String(), "已有通道测试任务正在运行或等待中")
+	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
 }
 
 func TestValidateChannelVertexRegion(t *testing.T) {
@@ -503,9 +503,9 @@ func TestValidateChannelVertexRegion(t *testing.T) {
 		{name: "plain region", region: "us-central1"},
 		{name: "global endpoint", region: "global"},
 		{name: "model region map", region: `{"default": "us-central1", "claude-sonnet-4": "us-east5"}`},
-		{name: "empty", region: "", wantErr: "部署地区不能为空"},
-		{name: "map without default", region: `{"claude-sonnet-4": "us-east5"}`, wantErr: "必须包含default"},
-		{name: "broken map", region: `{"default": "us-central1"`, wantErr: "JSON 格式错误"},
+		{name: "empty", region: "", wantErr: "Deployment region cannot be empty"},
+		{name: "map without default", region: `{"claude-sonnet-4": "us-east5"}`, wantErr: "must include a default field"},
+		{name: "broken map", region: `{"default": "us-central1"`, wantErr: "must be valid JSON"},
 		{name: "two regions without map", region: "us-central1 us-east5", wantErr: "单个地区"},
 	}
 
@@ -576,7 +576,7 @@ func TestGetVertexArrayKeysAcceptsArraysAndObjectSequences(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			keys, err := getVertexArrayKeys(test.input)
+			keys, _, err := getVertexArrayKeys(test.input)
 
 			require.NoError(t, err)
 			require.Len(t, keys, len(test.want))
@@ -596,7 +596,7 @@ func TestGetVertexArrayKeysAcceptsArraysAndObjectSequences(t *testing.T) {
 		`{"type": service_account}`,
 		"[" + keyA,
 	} {
-		_, err := getVertexArrayKeys(input)
+		_, _, err := getVertexArrayKeys(input)
 		assert.Error(t, err, input)
 	}
 }

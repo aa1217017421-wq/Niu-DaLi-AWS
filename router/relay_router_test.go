@@ -13,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -122,6 +124,9 @@ func TestClaudeMessageRoutesPreserveAuthenticationAndErrorSemantics(t *testing.T
 	} {
 		require.NoError(t, model.DB.Create(&token).Error)
 	}
+	// A model with only a disabled channel is configured but unavailable (503);
+	// a model no channel lists is not found (404).
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "paused-model", ChannelId: 19001, Enabled: false}).Error)
 	engine := gin.New()
 	SetRelayRouter(engine)
 
@@ -136,7 +141,8 @@ func TestClaudeMessageRoutesPreserveAuthenticationAndErrorSemantics(t *testing.T
 		{name: "IP restriction", key: "messagesip", errorType: "permission_error", status: http.StatusForbidden},
 		{name: "model restriction", key: "messageslimited", errorType: "permission_error", status: http.StatusForbidden},
 		{name: "malformed request", key: "messagesvalid", body: "{", errorType: "invalid_request_error", status: http.StatusBadRequest},
-		{name: "no eligible channel", key: "messagesvalid", errorType: "overloaded_error", status: http.StatusServiceUnavailable},
+		{name: "model not configured", key: "messagesvalid", errorType: "not_found_error", status: http.StatusNotFound},
+		{name: "no eligible channel", key: "messagesvalid", body: `{"model":"paused-model","max_tokens":16,"messages":[{"role":"user","content":"Hello"}]}`, errorType: "overloaded_error", status: http.StatusServiceUnavailable},
 	}
 	for _, path := range []string{"/v1/messages", "/anthropic/v1/messages"} {
 		for _, test := range tests {
@@ -231,6 +237,60 @@ func TestAnthropicAPIPrefixDoesNotFallBackToDashboardHTML(t *testing.T) {
 		assert.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
 		assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 		assert.NotContains(t, recorder.Body.String(), "<html>")
+	}
+}
+
+func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "veo-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "veotestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+	source, err := plugins.Source("google")
+	require.NoError(t, err)
+	registry := jsplugin.NewRegistry()
+	_, err = registry.RegisterFactory(source, jsplugin.Options{Key: "google"})
+	require.NoError(t, err)
+	// The plugin route authenticates as in production, then names itself.
+	handlers := func(generation *jsplugin.RoutingGeneration, group jsplugin.RouteGroup) []gin.HandlerFunc {
+		production := productionPluginRouteHandlers(generation, group)
+		return []gin.HandlerFunc{production[0], production[1], production[2], func(c *gin.Context) {
+			c.String(http.StatusOK, "plugin %s for user %d", group.Bindings[0].Plugin.Meta.Key, c.GetInt("id"))
+		}}
+	}
+	require.NoError(t, registry.SetGenerationPreparer(newPluginGenerationBuilder(engine.Routes(), nil, handlers).prepare))
+	require.Empty(t, registry.RoutingErrors())
+	previousRegistry := defaultPluginDispatcher.registry
+	defaultPluginDispatcher.registry = registry
+	t.Cleanup(func() { defaultPluginDispatcher.registry = previousRegistry })
+	engine.NoRoute(defaultPluginDispatcher.dispatch)
+
+	for _, testCase := range []struct {
+		method   string
+		path     string
+		toPlugin bool
+	}{
+		{method: http.MethodPost, path: "/v1beta/models/veo-3.1-generate-preview:predictLongRunning", toPlugin: true},
+		{method: http.MethodGet, path: "/v1beta/models/veo-3.1-generate-preview/operations/task_sample", toPlugin: true},
+		{method: http.MethodPost, path: "/v1beta/models/gemini-2.5-flash:generateContent"},
+	} {
+		t.Run(testCase.path, func(t *testing.T) {
+			request := httptest.NewRequest(testCase.method, testCase.path, strings.NewReader(`{}`))
+			request.Header.Set("x-goog-api-key", "veotestkey")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+
+			if testCase.toPlugin {
+				assert.Equal(t, fmt.Sprintf("plugin google for user %d", user.Id), recorder.Body.String())
+				return
+			}
+			// The relay looks for a Gemini channel serving the model; there is none.
+			assert.Equal(t, http.StatusNotFound, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), `"code":"model_not_found"`)
+		})
 	}
 }
 
