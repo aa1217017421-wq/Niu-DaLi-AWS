@@ -2,7 +2,6 @@ package claude
 
 import (
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -206,25 +205,26 @@ func TestFormatClaudeResponseInfo_NilClaudeInfo(t *testing.T) {
 	}
 }
 
+// ResponseText feeds the output-token estimate when upstream usage is missing,
+// so every generated delta kind must reach it, including tool input JSON.
 func TestFormatClaudeResponseInfo_ContentBlockDelta(t *testing.T) {
-	text := "hello"
-	claudeInfo := &ClaudeResponseInfo{
-		Usage:        &dto.Usage{},
-		ResponseText: strings.Builder{},
-	}
-	claudeResponse := &dto.ClaudeResponse{
-		Type: "content_block_delta",
-		Delta: &dto.ClaudeMediaMessage{
-			Text: &text,
-		},
-	}
-
-	ok := FormatClaudeResponseInfo(claudeResponse, nil, claudeInfo)
-	if !ok {
-		t.Fatal("expected true")
-	}
-	if claudeInfo.ResponseText.String() != "hello" {
-		t.Errorf("ResponseText = %q, want %q", claudeInfo.ResponseText.String(), "hello")
+	for _, tc := range []struct {
+		name  string
+		delta dto.ClaudeMediaMessage
+	}{
+		{name: "text", delta: dto.ClaudeMediaMessage{Type: "text_delta", Text: common.GetPointer("hello")}},
+		{name: "tool input", delta: dto.ClaudeMediaMessage{Type: "input_json_delta", PartialJson: common.GetPointer(`{"path":"a.go"}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+			ok := FormatClaudeResponseInfo(&dto.ClaudeResponse{Type: "content_block_delta", Delta: &tc.delta}, nil, claudeInfo)
+			require.True(t, ok)
+			want := tc.delta.Text
+			if want == nil {
+				want = tc.delta.PartialJson
+			}
+			assert.Equal(t, *want, claudeInfo.ResponseText.String())
+		})
 	}
 }
 

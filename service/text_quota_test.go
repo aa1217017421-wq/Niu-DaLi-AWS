@@ -115,6 +115,8 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		want                                      int
 		unit                                      billingexpr.BillingUnit
 		requestedImages, actualImages             int
+		streamEnd                                 relaycommon.StreamEndReason
+		relayMode                                 int
 	}{
 		{name: "missing usage charges once", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "zero usage charges once", expression: flat, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
@@ -140,6 +142,12 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "image quantity exceeds one-image wallet before submission", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 4, wallet: 20000, insufficient: true},
 		{name: "image override reserves extra quantity", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 1, outboundImages: 4, want: 80000, unit: billingexpr.BillingUnitRequest},
 		{name: "image override cannot exceed remaining wallet", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 1, outboundImages: 4, wallet: 40000, reserveInsufficient: true, refund: true},
+		{name: "client gone stream without output refunds token reservation", expression: mixed, estimate: 50000, stream: true, streamEnd: relaycommon.StreamEndReasonClientGone, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, unit: billingexpr.BillingUnitToken},
+		{name: "timed out stream without output refunds fixed price", expression: flat, stream: true, streamEnd: relaycommon.StreamEndReasonTimeout, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, unit: billingexpr.BillingUnitRequest},
+		{name: "interrupted stream with output still bills", expression: mixed, estimate: 50000, stream: true, streamEnd: relaycommon.StreamEndReasonClientGone, usage: &dto.Usage{PromptTokens: 50000, CompletionTokens: 10, TotalTokens: 50010}, want: 50000, unit: billingexpr.BillingUnitToken},
+		{name: "interrupted stream without output still bills delivered tool calls", expression: flat, groupRatio: 1.5, tool: true, stream: true, streamEnd: relaycommon.StreamEndReasonClientGone, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, want: 10500, unit: billingexpr.BillingUnitRequest},
+		{name: "normally ended stream without output still bills", expression: flat, stream: true, streamEnd: relaycommon.StreamEndReasonEOF, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "client gone image stream keeps requested images", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 3, stream: true, streamEnd: relaycommon.StreamEndReasonClientGone, relayMode: relayconstant.RelayModeImagesGenerations, want: 60000, unit: billingexpr.BillingUnitRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quota := startingQuota
@@ -177,11 +185,18 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
+			if tc.streamEnd != relaycommon.StreamEndReasonNone {
+				info.StreamStatus = relaycommon.NewStreamStatus()
+				info.StreamStatus.SetEndReason(tc.streamEnd, nil)
+			}
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 			if tc.expression == imageExpression {
 				ctx.Request.URL.Path = "/v1/images/generations"
 				info.RelayMode = relayconstant.RelayModeImagesGenerations
+			}
+			if tc.relayMode != 0 {
+				info.RelayMode = tc.relayMode
 			}
 			apiErr := PreConsumeBilling(ctx, reservation, info)
 			if tc.insufficient {
@@ -242,6 +257,12 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					assert.Equal(t, tc.want, log.Quota)
 					assert.Equal(t, tc.stream, log.IsStream)
 					assert.NotContains(t, log.Content, "无法扣费")
+					if tc.streamEnd != relaycommon.StreamEndReasonNone && tc.want == 0 {
+						assert.Contains(t, log.Content, "流式中断且无输出，不计费")
+						assert.Equal(t, tc.usage.PromptTokens, log.PromptTokens, "waived input tokens stay visible in the log")
+					} else {
+						assert.NotContains(t, log.Content, "流式中断")
+					}
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
