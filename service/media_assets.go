@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -92,7 +93,14 @@ func GetMediaAssetService() *MediaAssetService {
 func (s *MediaAssetService) Enabled() bool { return s.config.Enabled && s.store != nil }
 
 func (s *MediaAssetService) MaxUploadBytes() int64 {
-	return max(s.config.ImageMaxBytes, s.config.VideoMaxBytes)
+	return max(s.config.ImageMaxBytes, s.config.VideoMaxBytes, s.config.AudioMaxBytes)
+}
+
+// mediaAssetMIMEAliases lists the Content-Type spellings browsers and clients
+// send for the stored audio types. The stored MIME type stays canonical.
+var mediaAssetMIMEAliases = map[string][]string{
+	"audio/mpeg": {"audio/mp3", "audio/mpeg3", "audio/x-mpeg-3"},
+	"audio/wav":  {"audio/x-wav", "audio/wave", "audio/vnd.wave"},
 }
 
 func (s *MediaAssetService) Upload(ctx context.Context, userID int, filename, suppliedMIME string, content io.Reader) (*model.MediaAsset, error) {
@@ -100,7 +108,7 @@ func (s *MediaAssetService) Upload(ctx context.Context, userID int, filename, su
 		return nil, ErrMediaAssetUnavailable
 	}
 	ext := strings.ToLower(filepath.Ext(filename))
-	mimeType := map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}[ext]
+	mimeType := map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".wav": "audio/wav"}[ext]
 	if mimeType == "" || len(filename) > 255 || strings.ContainsAny(filename, "\x00\r\n/\\:") {
 		return nil, ErrMediaAssetInvalid
 	}
@@ -109,8 +117,11 @@ func (s *MediaAssetService) Upload(ctx context.Context, userID int, filename, su
 	if strings.HasPrefix(mimeType, "image/") {
 		kind = "image"
 		limit = s.config.ImageMaxBytes
+	} else if strings.HasPrefix(mimeType, "audio/") {
+		kind = "audio"
+		limit = s.config.AudioMaxBytes
 	}
-	if suppliedMIME != "" && suppliedMIME != "application/octet-stream" && suppliedMIME != mimeType {
+	if suppliedMIME != "" && suppliedMIME != "application/octet-stream" && suppliedMIME != mimeType && !slices.Contains(mediaAssetMIMEAliases[mimeType], suppliedMIME) {
 		return nil, ErrMediaAssetInvalid
 	}
 	random, err := common.GenerateRandomCharsKey(32)
@@ -168,11 +179,20 @@ func (s *MediaAssetService) Upload(ctx context.Context, userID int, filename, su
 		return nil, ErrMediaAssetInvalid
 	}
 	detected := http.DetectContentType(header)
-	if mimeType == "video/quicktime" {
-		if len(header) < 12 || string(header[4:8]) != "ftyp" || string(header[8:12]) != "qt  " {
-			return nil, ErrMediaAssetInvalid
-		}
-	} else if detected != mimeType {
+	var signatureValid bool
+	switch mimeType {
+	case "video/quicktime":
+		signatureValid = len(header) >= 12 && string(header[4:8]) == "ftyp" && string(header[8:12]) == "qt  "
+	case "audio/wav":
+		signatureValid = len(header) >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WAVE"
+	case "audio/mpeg":
+		// ID3-tagged files sniff as audio/mpeg. Untagged files start with an
+		// MPEG Layer III frame header: 11 sync bits, layer 01, version not 01.
+		signatureValid = detected == mimeType || len(header) >= 2 && header[0] == 0xFF && header[1]&0xE6 == 0xE2 && header[1]&0x18 != 0x08
+	default:
+		signatureValid = detected == mimeType
+	}
+	if !signatureValid {
 		return nil, ErrMediaAssetInvalid
 	}
 	if kind == "image" {

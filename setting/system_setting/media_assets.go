@@ -20,6 +20,7 @@ type MediaAssetConfig struct {
 	SigningKey    string
 	ImageMaxBytes int64
 	VideoMaxBytes int64
+	AudioMaxBytes int64
 	UserMaxBytes  int64
 }
 
@@ -34,11 +35,13 @@ func LoadMediaAssetConfig() (MediaAssetConfig, error) {
 		SigningKey:    os.Getenv("MEDIA_ASSET_SIGNING_KEY"),
 		ImageMaxBytes: 50 << 20,
 		VideoMaxBytes: 500 << 20,
+		AudioMaxBytes: 50 << 20,
 		UserMaxBytes:  5 << 30,
 	}
 	for name, target := range map[string]*int64{
 		"MEDIA_ASSET_MAX_IMAGE_BYTES": &c.ImageMaxBytes,
 		"MEDIA_ASSET_MAX_VIDEO_BYTES": &c.VideoMaxBytes,
+		"MEDIA_ASSET_MAX_AUDIO_BYTES": &c.AudioMaxBytes,
 		"MEDIA_ASSET_USER_MAX_BYTES":  &c.UserMaxBytes,
 	} {
 		if value := os.Getenv(name); value != "" {
@@ -68,7 +71,7 @@ func LoadMediaAssetConfig() (MediaAssetConfig, error) {
 			return c, errors.New("invalid media asset S3 endpoint")
 		}
 	}
-	if c.ImageMaxBytes > c.UserMaxBytes || c.VideoMaxBytes > c.UserMaxBytes {
+	if c.ImageMaxBytes > c.UserMaxBytes || c.VideoMaxBytes > c.UserMaxBytes || c.AudioMaxBytes > c.UserMaxBytes {
 		return c, errors.New("media asset user limit must cover the individual file limits")
 	}
 	return c, nil

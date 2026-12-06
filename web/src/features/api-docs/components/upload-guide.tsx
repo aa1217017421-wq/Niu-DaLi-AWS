@@ -36,13 +36,14 @@ export function UploadGuide() {
       </p>
       <p className='text-muted-foreground text-sm leading-7'>
         {t(
-          'Supported uploads: JPEG, PNG and WebP images; MP4, WebM and QuickTime videos. The filename extension must match the file content.'
+          'Supported uploads: JPEG, PNG and WebP images; MP4, WebM and QuickTime videos; MP3 and WAV audio. The filename extension must match the file content.'
         )}
       </p>
       <Tabs defaultValue='image'>
         <TabsList aria-label={t('Upload examples')}>
           <TabsTrigger value='image'>{t('Image upload')}</TabsTrigger>
           <TabsTrigger value='video'>{t('Video upload')}</TabsTrigger>
+          <TabsTrigger value='audio'>{t('Audio upload')}</TabsTrigger>
         </TabsList>
         <TabsContent value='image'>
           <ApiCodeExample
@@ -54,6 +55,12 @@ export function UploadGuide() {
           <ApiCodeExample
             title={t('Video upload')}
             code={mediaUploadExample('video')}
+          />
+        </TabsContent>
+        <TabsContent value='audio'>
+          <ApiCodeExample
+            title={t('Audio upload')}
+            code={mediaUploadExample('audio')}
           />
         </TabsContent>
       </Tabs>
@@ -75,7 +82,7 @@ export function UploadGuide() {
       />
       <p className='text-muted-foreground text-sm leading-7'>
         {t(
-          'asset_id is a private reference belonging to your account, not a public URL. Other accounts cannot use it. Upload each image or video separately.'
+          'asset_id is a private reference belonging to your account, not a public URL. Other accounts cannot use it. Upload each file separately.'
         )}
       </p>
       <p className='text-muted-foreground text-sm leading-7'>

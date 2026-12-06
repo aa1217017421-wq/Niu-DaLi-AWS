@@ -125,6 +125,41 @@ describe('public model API documentation', () => {
     ])
   })
 
+  it('shows an MP3 upload example after a guest selects the audio upload tab', async () => {
+    const user = userEvent.setup()
+    renderDocs()
+
+    await user.click(await screen.findByRole('tab', { name: 'Audio upload' }))
+
+    expect(screen.getByRole('tab', { name: 'Audio upload' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(
+      screen.getByLabelText('Audio upload', { selector: 'pre' })
+    ).toHaveTextContent("-F 'file=@voice.mp3'")
+  })
+
+  it('pairs reference audio with a reference image when the audio reference example is selected', async () => {
+    const user = userEvent.setup()
+    renderDocs()
+
+    await user.click(
+      await screen.findByRole('tab', { name: 'Audio reference' })
+    )
+
+    const example = screen.getByLabelText('Audio reference', {
+      selector: 'pre',
+    })
+    const request = JSON.parse(
+      example.textContent?.match(/-d '([\s\S]+)'$/)?.[1] ?? ''
+    )
+    expect(request.media).toEqual([
+      { asset_id: 'media_IMAGE_ID', role: 'reference_image' },
+      { asset_id: 'media_AUDIO_ID', role: 'reference_audio' },
+    ])
+  })
+
   it('keeps examples scrollable on small screens and updates guide text when the language changes', async () => {
     i18next.addResourceBundle('zh', 'translation', zh.translation, true, true)
     renderDocs()

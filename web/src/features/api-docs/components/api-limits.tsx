@@ -26,7 +26,7 @@ export function ApiLimits() {
       <h2 className='text-2xl font-semibold'>{t('Limits and errors')}</h2>
       <p className='text-muted-foreground leading-7'>
         {t(
-          'Default upload limits: 50 MiB per image, 500 MiB per video and 5 GiB of stored media per account. Administrators can change these limits.'
+          'Default upload limits: 50 MiB per image, 500 MiB per video, 50 MiB per audio file and 5 GiB of stored media per account. Administrators can change these limits.'
         )}
       </p>
       <p className='text-muted-foreground leading-7'>
@@ -36,7 +36,7 @@ export function ApiLimits() {
       </p>
       <p className='text-muted-foreground leading-7'>
         {t(
-          'Upload image or video files, not local paths, browser blob URLs or Base64 strings in asset_id. Supported formats and file sizes are checked by the upload service; model-specific media requirements still apply.'
+          'Upload image, video or audio files, not local paths, browser blob URLs or Base64 strings in asset_id. Supported formats and file sizes are checked by the upload service; model-specific media requirements still apply.'
         )}
       </p>
       <ul className='list-disc space-y-2 pl-5 text-sm leading-7'>

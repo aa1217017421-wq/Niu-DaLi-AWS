@@ -60,7 +60,7 @@ export type SigningInput = string | ArrayBuffer | ArrayBufferView;
 export type DigestEncoding = "hex" | "base64" | "base64url" | "bytes";
 export type FileReference = Readonly<{ref: string; field: string; filename: string; mimeType: string; size: number}>;
 /** Short-lived transport access; never return or persist url/fileRef in task data, state, logs, or renderers. */
-export type MediaAsset = Readonly<{type: "image" | "video"; mimeType: string; size: number; url: string; fileRef: string}>;
+export type MediaAsset = Readonly<{type: "image" | "video" | "audio"; mimeType: string; size: number; url: string; fileRef: string}>;
 export type MediaAssets = Readonly<Record<string, MediaAsset>>;
 export type FilePlaceholder = Readonly<{__fileRef: string; encoding: "base64" | "dataUrl"; mimeType?: string; maxBytes?: number}>;
 export type DecodedBody =

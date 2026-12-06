@@ -161,7 +161,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["type", "mimeType", "size", "url", "fileRef"],
       "properties": {
-        "type": {"enum": ["image", "video"]},
+        "type": {"enum": ["image", "video", "audio"]},
         "mimeType": {"type": "string"},
         "size": {"type": "integer", "minimum": 1},
         "url": {"type": "string", "format": "uri"},

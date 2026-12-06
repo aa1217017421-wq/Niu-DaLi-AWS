@@ -180,7 +180,7 @@ func runMediaAssetContracts(t *testing.T, db *gorm.DB) {
 	for key, value := range map[string]string{
 		"MEDIA_ASSET_ENABLED": "true", "MEDIA_ASSET_S3_BUCKET": "media-test", "MEDIA_ASSET_S3_REGION": "us-east-1", "MEDIA_ASSET_S3_ENDPOINT": endpoint,
 		"MEDIA_ASSET_PUBLIC_BASE_URL": "https://media.example.test", "MEDIA_ASSET_SIGNING_KEY": "test-only-signing-secret-at-least-32-bytes",
-		"MEDIA_ASSET_MAX_IMAGE_BYTES": "4096", "MEDIA_ASSET_MAX_VIDEO_BYTES": "8192", "MEDIA_ASSET_USER_MAX_BYTES": "32768",
+		"MEDIA_ASSET_MAX_IMAGE_BYTES": "4096", "MEDIA_ASSET_MAX_VIDEO_BYTES": "8192", "MEDIA_ASSET_MAX_AUDIO_BYTES": "4096", "MEDIA_ASSET_USER_MAX_BYTES": "32768",
 		"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "", "AWS_EC2_METADATA_DISABLED": "true",
 	} {
 		t.Setenv(key, value)
@@ -377,6 +377,38 @@ func runMediaAssetContracts(t *testing.T, db *gorm.DB) {
 	_, err = model.ClaimExpiredMediaAsset(ctx, stale.ID, now)
 	require.NoError(t, err, "abandoned submission leases eventually release originals")
 	require.NoError(t, service.GetMediaAssetService().Cleanup(ctx, now+2*model.MediaAssetRetention))
+
+	// Audio uploads store one canonical MIME type and pass a signature check;
+	// browsers send alias Content-Types and curl sends application/octet-stream.
+	wav := append([]byte("RIFF\x24\x00\x00\x00WAVEfmt "), make([]byte, 32)...)
+	mp3 := append([]byte{0xFF, 0xFB, 0x90, 0x00}, make([]byte, 64)...)
+	id3 := append([]byte("ID3\x04\x00\x00"), make([]byte, 32)...)
+	for _, tc := range []struct {
+		name   string
+		part   mediaUploadPart
+		status int
+		mime   string
+	}{
+		{"wav with alias MIME", mediaUploadPart{"file", "voice.wav", "audio/x-wav", wav}, 201, "audio/wav"},
+		{"untagged mp3 with alias MIME", mediaUploadPart{"file", "voice.mp3", "audio/mp3", mp3}, 201, "audio/mpeg"},
+		{"ID3 mp3 without MIME", mediaUploadPart{"file", "voice.mp3", "", id3}, 201, "audio/mpeg"},
+		{"forged audio bytes", mediaUploadPart{"file", "voice.mp3", "audio/mpeg", []byte("not an audio file")}, 400, ""},
+		{"wav bytes named mp3", mediaUploadPart{"file", "voice.mp3", "audio/mpeg", wav}, 400, ""},
+		{"audio MIME on an image", mediaUploadPart{"file", "input.png", "audio/mpeg", f.png}, 400, ""},
+		{"audio oversize", mediaUploadPart{"file", "voice.wav", "audio/wav", append(wav, make([]byte, 4096)...)}, 413, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := f.upload(tc.part)
+			require.Equal(t, tc.status, r.Code, r.Body.String())
+			if tc.status != http.StatusCreated {
+				return
+			}
+			var uploaded map[string]any
+			require.NoError(t, common.Unmarshal(r.Body.Bytes(), &uploaded))
+			assert.Equal(t, "audio", uploaded["type"])
+			assert.Equal(t, tc.mime, uploaded["mime_type"])
+		})
+	}
 }
 
 func newMediaS3Fixture(t *testing.T) string {

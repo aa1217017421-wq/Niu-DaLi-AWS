@@ -2125,16 +2125,21 @@ func TestTaskPluginPlatformMediaContract(t *testing.T) {
 	require.NoError(t, service.InitMediaAssets(t.Context()))
 	id := "media_" + strings.Repeat("a", 32)
 	require.NoError(t, model.DB.Create(&model.MediaAsset{ID: id, UserID: 41, ObjectKey: "object", Type: "image", MIMEType: "image/png", Size: 11, State: model.MediaAssetReady, CreatedAt: time.Now().Unix(), ExpiresAt: time.Now().Unix() + 86400}).Error)
+	audioID := "media_" + strings.Repeat("b", 32)
+	require.NoError(t, model.DB.Create(&model.MediaAsset{ID: audioID, UserID: 41, ObjectKey: "audio", Type: "audio", MIMEType: "audio/mpeg", Size: 11, State: model.MediaAssetReady, CreatedAt: time.Now().Unix(), ExpiresAt: time.Now().Unix() + 86400}).Error)
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get("routek-seedance")
 	require.True(t, found)
 	for _, tc := range []struct {
 		name, path, media, wantError string
+		asset, assetType             string
 		user                         int
 	}{
 		{name: "protocol image input", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"first_frame"}]`},
 		{name: "native image input", path: "/routek/api/v3/contents/generations/tasks", user: 41, media: `[{"asset_id":"` + id + `","role":"first_frame"}]`},
 		{name: "owner isolation", path: "/v1/videos", user: 42, media: `[{"asset_id":"` + id + `","role":"first_frame"}]`, wantError: "unavailable or not owned"},
 		{name: "inferred media type", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"reference_video"}]`, wantError: "does not match"},
+		{name: "audio reference input", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + audioID + `","role":"reference_audio"}]`, asset: audioID, assetType: "audio"},
+		{name: "audio role requires an audio asset", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"reference_audio"}]`, wantError: "does not match"},
 		{name: "reject caller type", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"first_frame","type":"image"}]`, wantError: "only asset_id and role"},
 		{name: "reject URL substitution", path: "/v1/videos", user: 41, media: `[{"url":"https://other.example/image.png","role":"first_frame"}]`, wantError: "requires asset_id and role"},
 		{name: "reject null", path: "/v1/videos", user: 41, media: `null`, wantError: "between 1 and 32"},
@@ -2144,12 +2149,16 @@ func TestTaskPluginPlatformMediaContract(t *testing.T) {
 			router := gin.New()
 			router.Use(func(c *gin.Context) { common.SetContextKey(c, constant.ContextKeyUserId, tc.user); c.Next() })
 			prepared := func(c *gin.Context) {
+				assetID, assetType := id, "image"
+				if tc.asset != "" {
+					assetID, assetType = tc.asset, tc.assetType
+				}
 				request := c.MustGet(jsplugin.ContextKeyRouteRequest).(jsplugin.RouteRequestContext)
-				assert.Equal(t, []string{id}, c.MustGet(jsplugin.ContextKeyMediaAssetIDs))
-				asset := request.Assets[id].(map[string]any)
-				assert.Equal(t, "image", asset["type"])
-				assert.Equal(t, "asset_file:"+id, asset["fileRef"])
-				assert.Contains(t, asset["url"], "https://platform.example/v1/media/assets/"+id+"/source?")
+				assert.Equal(t, []string{assetID}, c.MustGet(jsplugin.ContextKeyMediaAssetIDs))
+				asset := request.Assets[assetID].(map[string]any)
+				assert.Equal(t, assetType, asset["type"])
+				assert.Equal(t, "asset_file:"+assetID, asset["fileRef"])
+				assert.Contains(t, asset["url"], "https://platform.example/v1/media/assets/"+assetID+"/source?")
 				storage, err := common.GetBodyStorage(c)
 				require.NoError(t, err)
 				raw, err := storage.Bytes()

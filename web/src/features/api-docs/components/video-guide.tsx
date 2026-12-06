@@ -31,7 +31,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { videoRequestExample, type VideoExample } from '../lib/examples'
 import { ApiCodeExample } from './api-code-example'
 
-const EXAMPLES: VideoExample[] = ['text', 'image', 'video', 'frames']
+const EXAMPLES: VideoExample[] = ['text', 'image', 'video', 'audio', 'frames']
 
 export function VideoGuide() {
   const { t } = useTranslation()
@@ -39,6 +39,7 @@ export function VideoGuide() {
     text: t('Text to video'),
     image: t('Image reference'),
     video: t('Video reference'),
+    audio: t('Audio reference'),
     frames: t('First and last frames'),
   }
   const fields = [
@@ -60,7 +61,10 @@ export function VideoGuide() {
       t('Output resolution and aspect ratio supported by the selected model.'),
     ],
     ['media[].asset_id', t('The id returned by the media upload API.')],
-    ['media[].role', t('How the model should use this image or video.')],
+    [
+      'media[].role',
+      t('How the model should use this image, video or audio file.'),
+    ],
   ]
 
   return (
@@ -121,6 +125,12 @@ export function VideoGuide() {
           {t('Reference motion and camera movement.')}
         </p>
         <p>
+          <code>reference_audio</code> —{' '}
+          {t(
+            'Reference voice, music or rhythm. Use MP3 or WAV, up to 3 files, together with at least one reference image or video.'
+          )}
+        </p>
+        <p>
           <code>first_frame / last_frame</code> —{' '}
           {t(
             'Set the opening and closing images. A last frame requires a first frame.'
@@ -128,7 +138,7 @@ export function VideoGuide() {
         </p>
         <p className='text-muted-foreground mt-2'>
           {t(
-            'Frame mode cannot be mixed with reference images or videos. Available roles, media counts and output settings depend on the selected model.'
+            'Frame mode cannot be mixed with reference images, videos or audio. Available roles, media counts and output settings depend on the selected model.'
           )}
         </p>
       </div>

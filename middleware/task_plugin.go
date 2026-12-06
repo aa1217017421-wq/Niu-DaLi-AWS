@@ -1001,6 +1001,16 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 	}
 }
 
+// taskPluginMediaRoleTypes maps each public media role to the asset type the
+// host infers at upload. Plugins decide which roles a model accepts.
+var taskPluginMediaRoleTypes = map[string]string{
+	"first_frame":     "image",
+	"last_frame":      "image",
+	"reference_image": "image",
+	"reference_video": "video",
+	"reference_audio": "audio",
+}
+
 // resolveTaskPluginMedia keeps storage credentials and transport URLs out of
 // the public request while exposing only owner-checked, request-scoped assets.
 func resolveTaskPluginMedia(c *gin.Context, request *pluginruntime.RouteRequestContext) error {
@@ -1036,9 +1046,7 @@ func resolveTaskPluginMedia(c *gin.Context, request *pluginruntime.RouteRequestC
 		if !idOK || id == "" || strings.TrimSpace(id) != id || !roleOK {
 			return errors.New("each media entry requires asset_id and role")
 		}
-		switch role {
-		case "first_frame", "last_frame", "reference_image", "reference_video":
-		default:
+		if _, supported := taskPluginMediaRoleTypes[role]; !supported {
 			return errors.New("unsupported media role")
 		}
 		if _, exists := roles[id]; !exists {
@@ -1053,7 +1061,7 @@ func resolveTaskPluginMedia(c *gin.Context, request *pluginruntime.RouteRequestC
 	request.Assets = make(map[string]any, len(assets))
 	for id, asset := range assets {
 		for _, role := range roles[id] {
-			if role == "reference_video" && asset.Type != "video" || role != "reference_video" && asset.Type != "image" {
+			if asset.Type != taskPluginMediaRoleTypes[role] {
 				return errors.New("media role does not match the uploaded file type")
 			}
 		}

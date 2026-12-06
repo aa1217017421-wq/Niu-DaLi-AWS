@@ -884,12 +884,13 @@ func TestSeedance88ExtendedInputs(t *testing.T) {
 func TestRoutekSeedanceConvertsPlatformMediaAndPreservesGenerationParameters(t *testing.T) {
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get("routek-seedance")
 	require.True(t, found)
-	assert.Equal(t, "1.2.0", plugin.Meta.Version)
+	assert.Equal(t, "1.3.0", plugin.Meta.Version)
 	assert.Contains(t, plugin.Meta.RequiredCapabilities, jsplugin.CapabilityMediaAssets)
 	const model = "doubao-seedance-2-5"
 	assets := map[string]any{
 		"media_image": map[string]any{"type": "image", "url": "https://platform.example/image/source?signature=test", "fileRef": "asset_file:media_image"},
 		"media_video": map[string]any{"type": "video", "url": "https://platform.example/video/source?signature=test", "fileRef": "asset_file:media_video"},
+		"media_audio": map[string]any{"type": "audio", "url": "https://platform.example/audio/source?signature=test", "fileRef": "asset_file:media_audio"},
 	}
 	for _, tc := range []struct {
 		name      string
@@ -900,9 +901,12 @@ func TestRoutekSeedanceConvertsPlatformMediaAndPreservesGenerationParameters(t *
 	}{
 		{name: "first and last frame", media: []any{map[string]any{"asset_id": "media_image", "role": "first_frame"}, map[string]any{"asset_id": "media_image", "role": "last_frame"}}},
 		{name: "image and video references", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_image"}, map[string]any{"asset_id": "media_video", "role": "reference_video"}}, video: true},
+		// Reference audio is an audio_url entry and keeps the no-reference-video price.
+		{name: "image and audio references", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_image"}, map[string]any{"asset_id": "media_audio", "role": "reference_audio"}}},
 		{name: "legacy text request"},
 		{name: "unknown asset", media: []any{map[string]any{"asset_id": "media_other", "role": "reference_image"}}, wantError: "Media asset is unavailable"},
 		{name: "wrong type", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_video"}}, wantError: "requires a video"},
+		{name: "audio role requires an audio asset", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_audio"}}, wantError: "requires an audio"},
 		{name: "unknown role", media: []any{map[string]any{"asset_id": "media_image", "role": "thumbnail"}}, wantError: "Unsupported media role"},
 		{name: "ambiguous legacy media", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_image"}}, legacy: true, wantError: "cannot be combined"},
 		{name: "invalid frame combination", media: []any{map[string]any{"asset_id": "media_image", "role": "first_frame"}, map[string]any{"asset_id": "media_video", "role": "reference_video"}}, wantError: "cannot be mixed"},
@@ -939,6 +943,9 @@ func TestRoutekSeedanceConvertsPlatformMediaAndPreservesGenerationParameters(t *
 				for i, media := range tc.media {
 					entry := content[i+1].(map[string]any)
 					assert.Equal(t, media.(map[string]any)["role"], entry["role"])
+					if entry["role"] == "reference_audio" {
+						assert.Equal(t, map[string]any{"url": "https://platform.example/audio/source?signature=test"}, entry["audio_url"])
+					}
 				}
 			} else {
 				require.Len(t, content, 1)

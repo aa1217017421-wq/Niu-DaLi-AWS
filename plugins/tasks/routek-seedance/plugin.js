@@ -43,7 +43,7 @@ export const meta = {
   key: "routek-seedance",
   name: "Routek Seedance",
   icon: "text:RK",
-  version: "1.2.0",
+  version: "1.3.0",
   author: { name: "Niu Dali" },
   description: { en: "Routek Seedance video generation billed in standard seconds including reference processing", zh: "Routek Seedance 视频生成与含参考处理的标准秒计费" },
   baseUrl: "https://routek.ai",
@@ -102,7 +102,7 @@ function resolveMedia(req, assets) {
   if (legacy.some(key => req[key] !== undefined) || req.metadata && ["content", "referenceVideos", "referenceAudios", "firstFrame", "lastFrame"].some(key => req.metadata[key] !== undefined)) throw new Error("media cannot be combined with legacy media parameters");
   const result = { ...req };
   delete result.media;
-  const images = [], videos = [];
+  const images = [], videos = [], audios = [];
   for (const item of req.media) {
     if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 2 || typeof item.asset_id !== "string" || typeof item.role !== "string") throw new Error("Each media entry requires asset_id and role");
     const asset = assets && Object.prototype.hasOwnProperty.call(assets, item.asset_id) && assets[item.asset_id];
@@ -110,6 +110,11 @@ function resolveMedia(req, assets) {
     if (item.role === "reference_video") {
       if (asset.type !== "video") throw new Error("reference_video requires a video asset");
       videos.push(asset.url);
+    } else if (item.role === "reference_audio") {
+      // Routek forwards audio_url entries; reference audio never selects the
+      // reference-video price, so it adds no usage fact at submission.
+      if (asset.type !== "audio") throw new Error("reference_audio requires an audio asset");
+      audios.push(asset.url);
     } else {
       if (asset.type !== "image") throw new Error("Image roles require an image asset");
       if (item.role === "reference_image") images.push(asset.url);
@@ -122,6 +127,7 @@ function resolveMedia(req, assets) {
   }
   if (images.length) result.images = images;
   if (videos.length) result.video_refs = videos;
+  if (audios.length) result.audio_refs = audios;
   return result;
 }
 

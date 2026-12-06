@@ -146,6 +146,11 @@ export function ApiDocsContent() {
             </p>
             <p className='text-muted-foreground leading-7'>
               {t(
+                'Reference images and audio do not select the reference video rate. Final billable seconds still follow actual usage.'
+              )}
+            </p>
+            <p className='text-muted-foreground leading-7'>
+              {t(
                 'Creation reserves an estimated charge. When generation finishes, actual usage determines the final billable seconds and any additional charge or refund. Usage logs show the output duration and standard billable seconds separately. Repeated task queries do not create another generation charge.'
               )}
             </p>

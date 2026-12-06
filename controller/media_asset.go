@@ -193,7 +193,7 @@ func writeMediaAssetError(c *gin.Context, err error) {
 	case errors.Is(err, model.ErrMediaAssetNotFound):
 		status, code, message = http.StatusNotFound, "media_asset_not_found", "Media asset not found or expired"
 	case errors.Is(err, service.ErrMediaAssetInvalid):
-		status, code, message = http.StatusBadRequest, "invalid_media_file", "Upload exactly one supported image or video in the file field"
+		status, code, message = http.StatusBadRequest, "invalid_media_file", "Upload exactly one supported image, video or audio file in the file field"
 	case errors.Is(err, service.ErrMediaAssetTooLarge), errors.As(err, &tooLarge):
 		status, code, message = http.StatusRequestEntityTooLarge, "media_file_too_large", "Media file exceeds the upload limit"
 	case errors.Is(err, model.ErrMediaStorageQuota):
