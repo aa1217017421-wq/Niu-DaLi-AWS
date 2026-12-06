@@ -381,27 +381,29 @@ func TestKimiCacheUsageThroughRelayPrivacy(t *testing.T) {
 	}
 }
 
-// TestRelayErrorPassthroughHidesOnlyUpstreamAddressAndBalance pins what error
-// pass-through still hides, for Kimi K3.1 as for every model: the upstream's
-// addresses and the gateway's account with that upstream (balance, arrears,
-// API key). The client's own parameters, including URLs it sent, its own quota
-// and key errors, and every other diagnostic stay readable.
-func TestRelayErrorPassthroughHidesOnlyUpstreamAddressAndBalance(t *testing.T) {
+// TestRelayErrorPassthroughHidesOnlyUpstreamAddress pins what error
+// pass-through still hides, for every model: what leads a client to the
+// upstream, its addresses and its name. Official providers' names stay
+// readable. The upstream's own key and balance errors, the client's
+// parameters including URLs it sent, and every other diagnostic reach the
+// client with the upstream's status.
+func TestRelayErrorPassthroughHidesOnlyUpstreamAddress(t *testing.T) {
 	withErrorPassthrough(t)
 	const clientImage = "https://cdn.customer-site.com/cat.png"
 	const requestBody = `{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https:\/\/cdn.customer-site.com\/cat.png"}}]}]}`
 	const diagnostic = `{"error":{"type":"invalid_request_error","code":"invalid_request","param":"messages.content","message":"messages.content: cannot fetch https://cdn.customer-site.com/cat.png via https://ee.upstream-host.cn/v1/fetch (10.0.3.7:8080, gateway gw.upstream-host.cn)"}}`
+	const named = `{"error":{"type":"invalid_request_error","message":"Video requires a server-verified Upstream-Host file reference"}}`
+	const official = `{"error":{"type":"invalid_request_error","message":"not a valid moonshot flavored json schema"}}`
 	const balance = `{"error":{"type":"new_api_error","code":"insufficient_user_quota","message":"用户额度不足, 剩余额度: ¥-0.003830 (request id: upstream-ref)"}}`
-	const rejectedKey = `{"error":{"type":"nice_api_error","code":"token_unavailable","message":"Token is invalid or unavailable (expired, disabled, or quota exhausted)"}}`
+	const rejectedKey = `{"error":{"message":"Invalid API key.","type":"authentication_error","code":"invalid_api_key"}}`
 
 	for _, tc := range []struct {
 		name       string
 		status     int
 		body       string
+		baseURL    string
 		stream     bool
 		text       bool
-		ownQuota   bool
-		noChannel  bool
 		wantStatus int
 		want       []string
 		hidden     []string
@@ -417,44 +419,40 @@ func TestRelayErrorPassthroughHidesOnlyUpstreamAddressAndBalance(t *testing.T) {
 			hidden: []string{"upstream-host", "10.0.3.7"},
 		},
 		{
-			name: "upstream balance error", status: http.StatusForbidden, body: balance, wantStatus: http.StatusServiceUnavailable,
-			want:   []string{`"code":"upstream_error"`, "local-request"},
-			hidden: []string{"额度", "¥", "insufficient_user_quota", "upstream-ref"},
+			name: "upstream name", status: http.StatusBadRequest, body: named, wantStatus: http.StatusBadRequest,
+			want:   []string{"Video requires a server-verified *** file reference"},
+			hidden: []string{"Upstream-Host"},
+		},
+		{
+			name: "official provider name", status: http.StatusBadRequest, baseURL: "https://api.moonshot.cn", body: official, wantStatus: http.StatusBadRequest,
+			want: []string{"not a valid moonshot flavored json schema"},
+		},
+		{
+			name: "upstream balance error", status: http.StatusForbidden, body: balance, wantStatus: http.StatusForbidden,
+			want: []string{"用户额度不足, 剩余额度: ¥-0.003830 (request id: upstream-ref)", `"code":"insufficient_user_quota"`},
 		},
 		{
 			name: "upstream balance error in a stream", stream: true, body: balance, wantStatus: http.StatusOK,
-			want:   []string{"event: error", `"code":"upstream_error"`},
-			hidden: []string{"额度", "¥"},
+			want: []string{"event: error", "用户额度不足", "insufficient_user_quota"},
 		},
 		{
-			name: "non-JSON upstream balance error", status: http.StatusPaymentRequired, text: true, body: "Payment required: account balance is -3.20", wantStatus: http.StatusServiceUnavailable,
-			want:   []string{`"code":"upstream_error"`},
-			hidden: []string{"balance", "-3.20"},
+			name: "non-JSON upstream balance error", status: http.StatusPaymentRequired, text: true, body: "Payment required: account balance is -3.20", wantStatus: http.StatusPaymentRequired,
+			want: []string{"Payment required: account balance is -3.20"},
 		},
 		{
-			name: "client's own quota error", status: http.StatusForbidden, ownQuota: true, body: balance, wantStatus: http.StatusForbidden,
-			want: []string{"用户额度不足", "insufficient_user_quota"},
-		},
-		{
-			name: "upstream rejects the gateway's key", status: http.StatusUnauthorized, body: rejectedKey, wantStatus: http.StatusServiceUnavailable,
-			want:   []string{`"code":"upstream_error"`, "local-request"},
-			hidden: []string{"Token is invalid", "token_unavailable"},
-		},
-		{
-			name: "client's own key rejected before routing", status: http.StatusUnauthorized, noChannel: true, body: rejectedKey, wantStatus: http.StatusUnauthorized,
-			want: []string{"Token is invalid", "token_unavailable"},
+			name: "upstream rejects the gateway's key", status: http.StatusUnauthorized, body: rejectedKey, wantStatus: http.StatusUnauthorized,
+			want: []string{"Invalid API key.", `"code":"invalid_api_key"`, "authentication_error"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := privacyRouter(func(c *gin.Context) {
+				baseURL := tc.baseURL
+				if baseURL == "" {
+					baseURL = "https://ee.upstream-host.cn"
+				}
 				common.SetContextKey(c, constant.ContextKeyOriginalModel, "kimi-k3.1-pro")
-				if !tc.noChannel {
-					common.SetContextKey(c, constant.ContextKeyChannelId, 1)
-					common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://ee.upstream-host.cn")
-				}
-				if tc.ownQuota {
-					common.SetContextKey(c, constant.ContextKeyRelayErrorOwnQuota, true)
-				}
+				common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, baseURL)
 				switch {
 				case tc.stream:
 					c.Header("Content-Type", "text/event-stream")

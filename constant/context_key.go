@@ -75,9 +75,6 @@ const (
 
 	// ContextKeyPublicRequestValidationError marks a gateway-generated error with a safe field message.
 	ContextKeyPublicRequestValidationError ContextKey = "public_request_validation_error"
-	// ContextKeyRelayErrorOwnQuota marks a gateway error about the client's own
-	// quota, which error pass-through must not hide as an upstream balance error.
-	ContextKeyRelayErrorOwnQuota ContextKey = "relay_error_own_quota"
 
 	// ContextKeyAdminRejectReason stores an admin-only reject/block reason extracted from upstream responses.
 	// It is not returned to end users, but can be persisted into consume/error logs for debugging.

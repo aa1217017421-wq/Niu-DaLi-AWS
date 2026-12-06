@@ -46,12 +46,11 @@ func (w *relayPrivacyWriter) errorPassthrough() bool {
 }
 
 // upstreamErrorPrivacy is what passed-through errors still hide: the channel's
-// upstream addresses and the gateway's balance with that upstream.
+// upstream addresses and name.
 func (w *relayPrivacyWriter) upstreamErrorPrivacy() *common.UpstreamErrorPrivacy {
 	if w.privacy == nil {
 		w.privacy = common.NewUpstreamErrorPrivacy(w.ctx)
 	}
-	w.privacy.CredentialsRejected = w.Status() == http.StatusUnauthorized
 	return w.privacy
 }
 
@@ -214,23 +213,14 @@ func (w *relayPrivacyWriter) writeJSON(body []byte) error {
 		}
 	case w.mode == "error" || (len(body) > 0 && !gjson.ValidBytes(body)):
 		// A non-JSON upstream error under pass-through keeps its own text and
-		// status, apart from upstream addresses and upstream balance details.
-		public, hidden := w.upstreamErrorPrivacy().PassthroughErrorText(body)
-		body = public
-		if hidden {
-			w.hideUpstreamBalanceError()
-			body = w.failureTemplate()
-		}
+		// status, apart from the upstream's addresses and name.
+		body = w.upstreamErrorPrivacy().PassthroughErrorText(body)
 	case w.Status() == http.StatusBadRequest && common.GetContextKeyBool(w.ctx, constant.ContextKeyPublicRequestValidationError):
 		body = common.PublicRelayJSON(body, w.ctx.GetString(common.RequestIdKey), false)
 	case passthrough:
-		// Hand the upstream document back with gateway provenance, upstream
-		// addresses and upstream balance details removed.
-		public, hidden := common.PassthroughRelayJSON(body, w.upstreamErrorPrivacy())
-		body = public
-		if hidden {
-			w.hideUpstreamBalanceError()
-		}
+		// Hand the upstream document back with its own status, gateway
+		// provenance removed and the upstream's addresses and name masked.
+		body = common.PassthroughRelayJSON(body, w.upstreamErrorPrivacy())
 	default:
 		redactErrors := w.Status() < 400 || w.Status() >= 500 || w.ctx.GetInt("channel_id") > 0
 		if w.Status() >= 400 && redactErrors {
@@ -255,17 +245,6 @@ func (w *relayPrivacyWriter) writeJSON(body []byte) error {
 	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
 	_, err := w.ResponseWriter.Write(body)
 	return err
-}
-
-// hideUpstreamBalanceError reports a hidden upstream account error as the
-// service being unavailable: the upstream's 401, 402 or 403 would tell the
-// client its own key or quota is at fault.
-func (w *relayPrivacyWriter) hideUpstreamBalanceError() {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Del("Content-Encoding")
-	if w.Status() >= 400 {
-		w.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
-	}
 }
 
 // failureTemplate is the operator-visible placeholder used whenever the real

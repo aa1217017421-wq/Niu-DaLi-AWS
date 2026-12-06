@@ -515,9 +515,9 @@ func TestSecondRejectionTakesTheUsualErrorPath(t *testing.T) {
 
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
-	// An upstream 401 rejects the gateway's own key; the relay error privacy
-	// policy answers the client with a generic 503 instead.
-	assert.Equal(t, http.StatusServiceUnavailable, outcome.status, outcome.body)
+	// The upstream's 401 reaches the client with its own status under error
+	// pass-through.
+	assert.Equal(t, http.StatusUnauthorized, outcome.status, outcome.body)
 	requests := harness.upstream.captured()
 	assert.Len(t, requestsTo(requests, "/oauth/token"), 1)
 	assert.Len(t, requests, 3, "one send, one refresh, one resend")
@@ -537,9 +537,9 @@ func TestRejectionWithoutRefreshIsAnOrdinaryError(t *testing.T) {
 
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
-	// An upstream 401 rejects the gateway's own key; the relay error privacy
-	// policy answers the client with a generic 503 instead.
-	assert.Equal(t, http.StatusServiceUnavailable, outcome.status, outcome.body)
+	// The upstream's 401 reaches the client with its own status under error
+	// pass-through.
+	assert.Equal(t, http.StatusUnauthorized, outcome.status, outcome.body)
 	assert.Len(t, harness.upstream.captured(), 1)
 }
 

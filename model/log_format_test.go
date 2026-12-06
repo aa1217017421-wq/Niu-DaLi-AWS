@@ -199,43 +199,37 @@ func TestLegacyRejectReasonHandlesNullAdminInfo(t *testing.T) {
 	assert.Equal(t, "legacy-value", adminInfo["reject_reason"])
 }
 
-// TestUserErrorLogsHideOnlyUpstreamBalance pins the user view of error logs:
-// Kimi K3.1 errors are shown like any other model's, except that an error about
-// the gateway's account with the upstream (balance, rejected key) becomes the
-// public template.
-func TestUserErrorLogsHideOnlyUpstreamBalance(t *testing.T) {
-	const diagnostic = "status_code=400, messages.content: image could not be read"
-	const other = `{"status_code":400,"error_code":"invalid_request","error_type":"invalid_request_error","stream_status":{"status":"error","end_reason":"error","end_error":"upstream closed"}}`
-	upstreamError := Log{
+// TestUserErrorLogsKeepUpstreamErrors pins the user view of error logs: every
+// upstream diagnosis, including a rejected gateway key and an exhausted
+// upstream balance, reads as it was recorded. Only the channel name is dropped.
+func TestUserErrorLogsKeepUpstreamErrors(t *testing.T) {
+	diagnostic := Log{
 		ModelName:         "kimi-k3.1-pro",
 		Type:              LogTypeError,
 		RequestId:         "local-request",
 		UpstreamRequestId: "upstream-request",
 		ChannelId:         17,
 		ChannelName:       "private-provider",
-		Content:           diagnostic,
-		Other:             other,
+		Content:           "status_code=400, messages.content: image could not be read",
+		Other:             `{"status_code":400,"error_code":"invalid_request","error_type":"invalid_request_error","stream_status":{"status":"error","end_reason":"error","end_error":"upstream closed"}}`,
 	}
-	balance := upstreamError
+	balance := diagnostic
 	balance.Content = "status_code=403, 用户额度不足, 剩余额度: ¥-0.003830"
 	balance.Other = `{"status_code":403,"error_code":"insufficient_user_quota","error_type":"new_api_error"}`
-	rejectedKey := upstreamError
-	rejectedKey.Content = "status_code=401, Token is invalid or unavailable"
-	rejectedKey.Other = `{"status_code":401}`
+	rejectedKey := diagnostic
+	rejectedKey.Content = "status_code=401, Invalid API key."
+	rejectedKey.Other = `{"status_code":401,"error_code":"invalid_api_key","error_type":"openai_error"}`
 
-	admin := balance
-	FormatAdminLogs([]*Log{&admin})
-	assert.Equal(t, balance.Content, admin.Content, "operators keep the upstream balance error")
+	recorded := []Log{diagnostic, balance, rejectedKey}
+	shown := []*Log{&diagnostic, &balance, &rejectedKey}
+	formatUserLogs(shown, 0)
 
-	formatUserLogs([]*Log{&upstreamError, &balance, &rejectedKey}, 0)
-
-	assert.Equal(t, diagnostic, upstreamError.Content)
-	assert.JSONEq(t, other, upstreamError.Other)
-	assert.Equal(t, "upstream-request", upstreamError.UpstreamRequestId)
-	assert.Empty(t, upstreamError.ChannelName)
-	assert.Equal(t, common.PublicRelayFailureMessage("local-request"), balance.Content)
-	assert.JSONEq(t, `{"status_code":403}`, balance.Other)
-	assert.Equal(t, common.PublicRelayFailureMessage("local-request"), rejectedKey.Content)
+	for i, log := range shown {
+		assert.Equal(t, recorded[i].Content, log.Content)
+		assert.JSONEq(t, recorded[i].Other, log.Other)
+		assert.Equal(t, "upstream-request", log.UpstreamRequestId)
+		assert.Empty(t, log.ChannelName)
+	}
 }
 
 func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {

@@ -1038,9 +1038,9 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 		ignored                             bool
 	}{
 		{"business rejection", "context_length_exceeded", 400, 1, 400, false, true},
-		// The client never sends its key upstream, so a rejected upstream key is
-		// the gateway's account and reaches the client as 503.
-		{"credentials rejected as 400", "invalid_api_key", 400, 1, 503, false, false},
+		// A rejected upstream key reaches the client with the upstream's own
+		// status, but still counts against the channel's health.
+		{"credentials rejected as 400", "invalid_api_key", 400, 1, 400, false, false},
 		{"retry succeeds", "server_error", 500, 2, 200, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -11,8 +11,6 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 
 	"gorm.io/gorm"
 )
@@ -118,18 +116,10 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 // export alike.
 func formatUserLog(log *Log) {
 	log.ChannelName = ""
+	// Error logs keep the upstream's own diagnosis, including its key and
+	// balance errors; the upstream's addresses and name were masked when the
+	// log was recorded.
 	log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
-	// Error logs record upstream failures. The gateway's account with the
-	// upstream (balance, arrears, API key) is private; every other
-	// diagnostic is the user's to read.
-	if log.Type == LogTypeError && (gjson.Get(log.Other, "status_code").Int() == 401 || common.IsUpstreamAccountError(gjson.Get(log.Other, "error_code").String(), log.Content)) {
-		log.Content = common.PublicRelayFailureMessage(log.RequestId)
-		for _, path := range []string{"error_type", "error_code"} {
-			if clean, err := sjson.Delete(log.Other, path); err == nil {
-				log.Other = clean
-			}
-		}
-	}
 }
 
 func formatUserLogs(logs []*Log, startIdx int) {

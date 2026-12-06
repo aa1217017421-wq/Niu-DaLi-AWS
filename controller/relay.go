@@ -105,15 +105,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
-			// The relay privacy writer masks upstream addresses and balance details
-			// in HTTP errors, including an error written into an event stream, so
+			// The relay privacy writer masks the upstream's addresses and name in
+			// HTTP errors, including an error written into an event stream, so
 			// they carry the unmasked message: the client's own parameters stay
 			// readable. Realtime errors bypass that writer and mask the channel's
 			// upstream addresses here.
-			code := newAPIError.GetErrorCode()
-			if newAPIError.GetErrorType() == types.ErrorTypeNewAPIError && (code == types.ErrorCodeInsufficientUserQuota || code == types.ErrorCodePreConsumeTokenQuotaFailed) {
-				common.SetContextKey(c, constant.ContextKeyRelayErrorOwnQuota, true)
-			}
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				writeRelayStreamError(c, relayFormat, newAPIError)
