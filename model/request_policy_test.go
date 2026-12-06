@@ -84,19 +84,27 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"request_policy_setting.mode": "off"}), "the removed mode switch is not a policy option")
 			assert.False(t, CurrentRequestPolicy().Affinity.Rules[0].SkipRetryOnFailure)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"])
-			loadOptionsFromDatabase()
-			loadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "legacy rule JSON survives reloads without dropping extension fields")
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict"}))
-			loadOptionsFromDatabase()
-			loadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "a global mode never rewrites rule fields")
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"MultiKeyBalanceFailureThreshold": "3"}))
+			assert.Equal(t, 3, operation_setting.MultiKeyBalanceFailureThreshold)
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, 3, operation_setting.MultiKeyBalanceFailureThreshold, "the multi-key balance threshold survives a reload")
 			snapshot := CurrentRequestPolicy()
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "unknown"}))
 			assert.Same(t, snapshot, CurrentRequestPolicy())
 			for _, value := range []string{"-1", "1.5", "bad", strconv.Itoa(math.MaxInt)} {
 				assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"RetryTimes": value}))
+				assert.Same(t, snapshot, CurrentRequestPolicy())
+			}
+			for _, value := range []string{"0", "-1", "1.5", "bad"} {
+				assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"MultiKeyBalanceFailureThreshold": value}))
 				assert.Same(t, snapshot, CurrentRequestPolicy())
 			}
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.rules": "[", "RetryTimes": "8"}))
@@ -115,7 +123,7 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			option = Option{}
 			require.NoError(t, db.Where(map[string]any{"key": "RetryTimes"}).First(&option).Error)
 			assert.Equal(t, "2", option.Value)
-			loadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode, "a failed save keeps the persisted global mode")
 		})
 	}

@@ -6,8 +6,13 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
+
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,4 +96,110 @@ func TestSGLangMinTokensBounds(t *testing.T) {
 			require.NotNil(t, request.MinTokens)
 		})
 	}
+}
+
+// These requests go through the public format dispatcher, before channel
+// privacy filtering can remove an invalid safety_identifier.
+func TestOpenAIRequestSafetyIdentifierType(t *testing.T) {
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses} {
+		for _, tc := range []struct {
+			name  string
+			field string
+			valid bool
+		}{
+			{"omitted", "", true},
+			{"string", `,"safety_identifier":"user-123"`, true},
+			{"empty string", `,"safety_identifier":""`, true},
+			{"null", `,"safety_identifier":null`, true},
+			{"array", `,"safety_identifier":["user-123"]`, false},
+			{"object", `,"safety_identifier":{"id":"user-123"}`, false},
+			{"number", `,"safety_identifier":0`, false},
+			{"boolean", `,"safety_identifier":false`, false},
+		} {
+			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
+				c := newOpenAIContractContext(t, format, "kimi-k3.1-pro-highspeed", tc.field)
+				request, err := GetAndValidateRequest(c, format)
+				if tc.valid {
+					require.NoError(t, err)
+					assert.NotNil(t, request)
+					return
+				}
+				require.Error(t, err)
+				var apiErr *types.NewAPIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.Equal(t, "safety_identifier", apiErr.ToOpenAIError().Param)
+				assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyPublicRequestValidationError))
+			})
+		}
+	}
+}
+
+func TestKimiReasoningEffortContract(t *testing.T) {
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses} {
+		for _, tc := range []struct {
+			name   string
+			model  string
+			effort string
+			valid  bool
+		}{
+			{"default", "kimi-k3.1-pro-highspeed", "", true},
+			{"low", "kimi-k3.1-pro-highspeed", "low", true},
+			{"high", "kimi-k3.1-pro", "high", true},
+			{"max", "KIMI-K3.1-PRO-HIGHSPEED", "max", true},
+			{"ultra", "kimi-k3.1-pro-highspeed", "ultra", false},
+			{"none", "kimi-k3.1-pro", "none", true},
+			{"case sensitive effort", "kimi-k3.1-pro", "HIGH", false},
+			{"other model preserves none", "other-model", "none", true},
+			{"other model preserves vendor effort", "other-model", "ultra", true},
+		} {
+			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
+				field := ""
+				param := "reasoning_effort"
+				if tc.effort != "" {
+					if format == types.RelayFormatOpenAIResponses {
+						field = `,"reasoning":{"effort":"` + tc.effort + `"}`
+						param = "reasoning.effort"
+					} else {
+						field = `,"reasoning_effort":"` + tc.effort + `"`
+					}
+				}
+				request, err := GetAndValidateRequest(newOpenAIContractContext(t, format, tc.model, field), format)
+				if tc.valid {
+					require.NoError(t, err)
+					assert.NotNil(t, request)
+					return
+				}
+				require.Error(t, err)
+				var apiErr *types.NewAPIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.Equal(t, param, apiErr.ToOpenAIError().Param)
+			})
+		}
+	}
+
+	t.Run("explicit thinking disabled keeps the highspeed sampling contract", func(t *testing.T) {
+		c := newOpenAIContractContext(t, types.RelayFormatOpenAI, "kimi-k3.1-pro-highspeed", `,"thinking":{"type":"disabled"},"temperature":0.6,"top_p":0.95`)
+		request, err := GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"disabled"}`, string(request.THINKING))
+		require.NotNil(t, request.Temperature)
+		assert.Equal(t, 0.6, *request.Temperature)
+	})
+}
+
+func newOpenAIContractContext(t *testing.T, format types.RelayFormat, model, field string) *gin.Context {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	path := "/v1/chat/completions"
+	content := `,"messages":[{"role":"user","content":"hi"}]`
+	if format == types.RelayFormatOpenAIResponses {
+		path = "/v1/responses"
+		content = `,"input":"hi"`
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"model":"`+model+`"`+content+field+`}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	return c
 }

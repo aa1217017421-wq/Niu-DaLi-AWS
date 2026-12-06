@@ -1,6 +1,7 @@
 package common
 
 import (
+	"crypto/subtle"
 	"strings"
 	"sync"
 	"time"
@@ -53,16 +54,24 @@ func VerifyCodeWithKey(key string, code string, purpose string) bool {
 	if !okay || int(now.Sub(value.time).Seconds()) >= VerificationValidMinutes*60 {
 		return false
 	}
-	return code == value.code
+	return subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) == 1
 }
 
-func ConsumeVerificationCodeWithKey(key string, code string, purpose string) bool {
+// ConsumeCodeWithKey atomically verifies and removes a single-use code so
+// concurrent requests cannot replay the same token.
+func ConsumeCodeWithKey(key string, code string, purpose string) bool {
 	verificationMutex.Lock()
 	defer verificationMutex.Unlock()
-
 	mapKey := purpose + key
 	value, okay := verificationMap[mapKey]
-	if !okay || int(time.Since(value.time).Seconds()) >= VerificationValidMinutes*60 || value.code != code {
+	now := time.Now()
+	if !okay || int(now.Sub(value.time).Seconds()) >= VerificationValidMinutes*60 {
+		if okay {
+			delete(verificationMap, mapKey)
+		}
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) != 1 {
 		return false
 	}
 	delete(verificationMap, mapKey)
@@ -80,7 +89,7 @@ func DeleteVerificationCodeIfMatch(key string, code string, purpose string) bool
 	defer verificationMutex.Unlock()
 
 	mapKey := purpose + key
-	if value, okay := verificationMap[mapKey]; !okay || value.code != code {
+	if value, okay := verificationMap[mapKey]; !okay || subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) != 1 {
 		return false
 	}
 	delete(verificationMap, mapKey)

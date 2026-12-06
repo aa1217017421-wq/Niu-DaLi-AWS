@@ -260,7 +260,7 @@ async function renderUsersList(emptyInvitation = false, viewerRole = 100) {
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'admin', role: viewerRole })
-  const get = vi.spyOn(api, 'get').mockResolvedValue({
+  const usersResponse = {
     data: {
       success: true,
       data: {
@@ -286,7 +286,14 @@ async function renderUsersList(emptyInvitation = false, viewerRole = 100) {
         total: 1,
       },
     },
-  })
+  }
+  const get = vi
+    .spyOn(api, 'get')
+    .mockImplementation(async (url) =>
+      url === '/api/user_group/'
+        ? { data: { success: true, data: ['default'] } }
+        : usersResponse
+    )
   const root = createRootRoute()
   const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
   const users = createRoute({

@@ -117,6 +117,40 @@ describe('group settings workspace', () => {
     expect(screen.getByDisplayValue('user_group_1')).toBeVisible()
   })
 
+  it('prepends consecutive new groups and saves them without changing existing settings', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn(async (_values: typeof defaults) => {})
+    render(<Fixture onSave={onSave} />)
+
+    await user.click(screen.getByRole('button', { name: 'Add group' }))
+    await user.click(screen.getByRole('button', { name: 'Add group' }))
+    expect(
+      screen
+        .getAllByRole<HTMLInputElement>('textbox', { name: 'Group name' })
+        .map((input) => input.value)
+    ).toEqual(['group_2', 'group_1', 'default', 'vip'])
+
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const saved = onSave.mock.calls[0][0]
+    expect(JSON.parse(saved.GroupRatio)).toEqual({
+      group_2: 1,
+      group_1: 1,
+      default: 1,
+      vip: 0.8,
+    })
+    expect(JSON.parse(saved.UserUsableGroups)).toEqual({
+      group_2: '',
+      group_1: '',
+      default: 'Standard access',
+      vip: 'Premium access',
+    })
+    expect(JSON.parse(saved.TopupGroupRatio)).toEqual({ vip: 1.2 })
+    expect(saved.AutoGroups).toBe(defaults.AutoGroups)
+  })
+
   it('keeps the default group fixed and blocks saving duplicate names', async () => {
     const user = userEvent.setup()
     const onSave = vi.fn(async (_values: typeof defaults) => {})

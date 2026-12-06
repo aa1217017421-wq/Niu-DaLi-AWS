@@ -18,14 +18,19 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 
 func getUserUsableGroupsForSource(userGroup string) map[string]string {
 	groupsCopy := setting.GetUserUsableGroupsCopy()
-	if ratio_setting.ContainsGroupRatio("default") {
+	// Signed-in users can always use the default group. Guests (no source
+	// group) see only the configured usable groups, so an empty configuration
+	// hides every model and metric from them.
+	if userGroup != "" && ratio_setting.ContainsGroupRatio("default") {
 		if _, ok := groupsCopy["default"]; !ok {
 			groupsCopy["default"] = setting.GetUsableGroupDescription("default")
 		}
 	}
 	if !setting.UserGroupsConfigured() && userGroup != "" && ratio_setting.ContainsGroupRatio(userGroup) {
 		if _, ok := groupsCopy[userGroup]; !ok {
-			groupsCopy[userGroup] = "用户分组"
+			// The description is English source text that the web console
+			// translates; descriptions configured by administrators show as is.
+			groupsCopy[userGroup] = "User group"
 		}
 	}
 	if userGroup != "" {

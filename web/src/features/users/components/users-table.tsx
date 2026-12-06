@@ -37,12 +37,20 @@ import {
 import { TableCell, TableRow } from '@/components/ui/table'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
-import { ROLE } from '@/lib/roles'
-import { createServerError } from '@/lib/server-error-message'
+import { ROLE, canAccessUserManagement } from '@/lib/roles'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getManagedUserChildren, getUsers, searchUsers } from '../api'
+import {
+  getManagedUserChildren,
+  getUserGroupNames,
+  getUsers,
+  searchUsers,
+} from '../api'
 import {
   USER_STATUS,
   getUserStatusOptions,
@@ -207,6 +215,7 @@ export function UsersTable() {
   const queryClient = useQueryClient()
   const isUserManager = currentUser?.role === ROLE.USER_MANAGER
   const isThirdLevelUser = currentUser?.role === ROLE.THIRD_LEVEL_USER
+  const hasAdminAccess = (currentUser?.role ?? 0) >= ROLE.ADMIN
   const columns = useUsersColumns()
   const { refreshTrigger } = useUsers()
   const isMobile = useMediaQuery('(max-width: 640px)')
@@ -229,7 +238,7 @@ export function UsersTable() {
     columnFilters: [
       { columnId: 'status', searchKey: 'status', type: 'array' },
       { columnId: 'role', searchKey: 'role', type: 'array' },
-      { columnId: 'group', searchKey: 'group', type: 'string' },
+      { columnId: 'group', searchKey: 'group', type: 'array' },
     ],
   })
   const statusFilter =
@@ -241,8 +250,11 @@ export function UsersTable() {
       | string[]
       | undefined) ?? []
   const groupFilter =
-    (columnFilters.find((filter) => filter.id === 'group')?.value as string) ??
-    ''
+    (columnFilters.find((filter) => filter.id === 'group')?.value as
+      | string[]
+      | undefined) ?? []
+  // Only administrators get the group filter (see the query below).
+  const groupFilterValue = hasAdminAccess ? (groupFilter.at(0) ?? '') : ''
   const hasUnsupportedRoleFilter =
     isUserManager ||
     (isThirdLevelUser &&
@@ -260,6 +272,15 @@ export function UsersTable() {
       previous.filter((filter) => filter.id !== 'role')
     )
   }, [hasUnsupportedRoleFilter, roleFilter.length, onColumnFiltersChange])
+
+  // The group list is admin-only; delegated managers' users inherit their
+  // groups, so they get no group filter.
+  const { data: groupsData } = useQuery({
+    queryKey: ['admin-user-group-names'],
+    queryFn: async () => requireServerSuccess(await getUserGroupNames()),
+    staleTime: 5 * 60 * 1000,
+    enabled: hasAdminAccess,
+  })
 
   const sortParams = useMemo(() => {
     const activeSort = sorting[0]
@@ -294,7 +315,7 @@ export function UsersTable() {
       globalFilter,
       statusFilter,
       effectiveRoleFilter,
-      groupFilter,
+      groupFilterValue,
       sortParams,
       refreshTrigger,
     ],
@@ -303,7 +324,7 @@ export function UsersTable() {
       const hasColumnFilter =
         statusFilter.length > 0 ||
         effectiveRoleFilter.length > 0 ||
-        Boolean(groupFilter)
+        Boolean(groupFilterValue)
       const params = {
         p: pagination.pageIndex + 1,
         page_size: pagination.pageSize,
@@ -317,7 +338,7 @@ export function UsersTable() {
               keyword: globalFilter,
               status: statusFilter[0] ?? '',
               role: effectiveRoleFilter[0] ?? '',
-              group: groupFilter,
+              group: groupFilterValue,
               hierarchy: true,
             })
           : await getUsers({ ...params, hierarchy: true })
@@ -334,7 +355,7 @@ export function UsersTable() {
         total: result.data?.total || 0,
       }
     },
-    enabled: (currentUser?.role ?? 0) >= ROLE.USER_MANAGER,
+    enabled: canAccessUserManagement(currentUser?.role),
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[1] === currentUser?.id &&
       previousQuery?.queryKey[2] === currentUser?.role
@@ -350,10 +371,16 @@ export function UsersTable() {
       keyword: globalFilter?.trim() ?? '',
       status: statusFilterValue,
       role: roleFilterValue,
-      group: groupFilter,
+      group: groupFilterValue,
       ...sortParams,
     }),
-    [globalFilter, statusFilterValue, roleFilterValue, groupFilter, sortParams]
+    [
+      globalFilter,
+      statusFilterValue,
+      roleFilterValue,
+      groupFilterValue,
+      sortParams,
+    ]
   )
   const openIds = useMemo(() => getOpenUserIds(expanded), [expanded])
   const expandableTargets = useMemo(
@@ -434,7 +461,7 @@ export function UsersTable() {
     globalFilter,
     statusFilter,
     effectiveRoleFilter,
-    groupFilter,
+    groupFilterValue,
     sortParams,
     refreshTrigger,
   ])
@@ -548,6 +575,19 @@ export function UsersTable() {
             singleSelect: true,
           },
           ...roleFilters,
+          ...(hasAdminAccess
+            ? [
+                {
+                  columnId: 'group',
+                  title: t('User Group'),
+                  options: (groupsData?.data ?? []).map((group) => ({
+                    label: group,
+                    value: group,
+                  })),
+                  singleSelect: true,
+                },
+              ]
+            : []),
         ],
       }}
       renderRow={(row) => {

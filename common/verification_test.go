@@ -22,7 +22,7 @@ func TestDeleteVerificationCodeIfMatchPreservesReplacement(t *testing.T) {
 	assert.False(t, VerifyCodeWithKey(key, "new-code", purpose))
 }
 
-func TestConsumeVerificationCodeWithKeyIsSingleUseConcurrently(t *testing.T) {
+func TestConsumeCodeWithKeyIsSingleUseConcurrently(t *testing.T) {
 	key := "single-use@example.com"
 	purpose := PasswordResetPurpose
 	RegisterVerificationCodeWithKey(key, "one-time-code", purpose)
@@ -36,7 +36,7 @@ func TestConsumeVerificationCodeWithKeyIsSingleUseConcurrently(t *testing.T) {
 		go func() {
 			defer wait.Done()
 			<-start
-			if ConsumeVerificationCodeWithKey(key, "one-time-code", purpose) {
+			if ConsumeCodeWithKey(key, "one-time-code", purpose) {
 				consumed.Add(1)
 			}
 		}()
@@ -45,10 +45,10 @@ func TestConsumeVerificationCodeWithKeyIsSingleUseConcurrently(t *testing.T) {
 	wait.Wait()
 
 	require.Equal(t, int32(1), consumed.Load())
-	assert.False(t, ConsumeVerificationCodeWithKey(key, "one-time-code", purpose))
+	assert.False(t, ConsumeCodeWithKey(key, "one-time-code", purpose))
 }
 
-func TestConsumeVerificationCodeWithKeyRejectsExpiredCode(t *testing.T) {
+func TestConsumeCodeWithKeyRejectsExpiredCode(t *testing.T) {
 	key := "expired-code@example.com"
 	purpose := ManagedPasswordResetPurpose
 	previousValidity := VerificationValidMinutes
@@ -59,5 +59,5 @@ func TestConsumeVerificationCodeWithKeyRejectsExpiredCode(t *testing.T) {
 	})
 	RegisterVerificationCodeWithKey(key, "expired-code", purpose)
 
-	assert.False(t, ConsumeVerificationCodeWithKey(key, "expired-code", purpose))
+	assert.False(t, ConsumeCodeWithKey(key, "expired-code", purpose))
 }

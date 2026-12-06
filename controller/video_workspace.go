@@ -318,7 +318,7 @@ type videoWorkspaceVideoReference struct {
 // Only the owner's completed, credentialless artifact can be handed to another
 // provider. Dashboard URLs and authenticated provider content endpoints are not
 // usable media references and must never be forwarded with channel credentials.
-func videoWorkspaceReferenceURL(userID int, reference videoWorkspaceVideoReference) (string, error) {
+func videoWorkspaceReferenceURL(ctx context.Context, userID int, reference videoWorkspaceVideoReference) (string, error) {
 	task, exists, err := model.GetByTaskId(userID, reference.TaskID)
 	if err != nil || !exists || task == nil || task.Status != model.TaskStatusSuccess || !task.ResultRetrievable() {
 		return "", errors.New("Reference video must be one of your completed tasks")
@@ -341,7 +341,7 @@ func videoWorkspaceReferenceURL(userID int, reference videoWorkspaceVideoReferen
 		if !ok {
 			return "", errors.New("Reference video cannot be reused by this provider")
 		}
-		content, err := provider.BuildContentRequest(task, reference.ArtifactKey, relaychannel.TaskArtifactClientRequest{Method: http.MethodGet})
+		content, err := provider.BuildContentRequest(ctx, task, reference.ArtifactKey, relaychannel.TaskArtifactClientRequest{Method: http.MethodGet})
 		if err != nil || content == nil || !content.Credentialless || len(content.Headers) != 0 || len(content.Body) != 0 || content.Method != "" && content.Method != http.MethodGet {
 			return "", errors.New("Reference video requires provider authentication and cannot be reused")
 		}
@@ -567,7 +567,7 @@ func PrepareVideoWorkspaceSubmission(c *gin.Context) {
 			return
 		}
 		seenVideos[reference] = true
-		mediaURL, err := videoWorkspaceReferenceURL(userID, reference)
+		mediaURL, err := videoWorkspaceReferenceURL(c.Request.Context(), userID, reference)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 			return

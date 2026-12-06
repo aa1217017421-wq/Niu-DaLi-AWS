@@ -31,32 +31,31 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command'
+import { useSearch } from '@/context/search-provider'
 import { useTheme } from '@/context/theme-provider'
 import { useSidebarView } from '@/hooks/use-sidebar-view'
 
 import { ScrollArea } from './ui/scroll-area'
 
-type CommandMenuProps = {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-}
-
-export function CommandMenu(props: CommandMenuProps) {
+export function CommandMenu() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { setTheme } = useTheme()
+  const { open, setOpen } = useSearch()
+  // Offer the same pages as the sidebar, so search never lists pages the
+  // user's role or the sidebar settings hide.
   const { navGroups } = useSidebarView()
 
   const runCommand = React.useCallback(
     (command: () => unknown) => {
-      props.onOpenChange(false)
+      setOpen(false)
       command()
     },
-    [props]
+    [setOpen]
   )
 
   return (
-    <CommandDialog modal open={props.open} onOpenChange={props.onOpenChange}>
+    <CommandDialog modal open={open} onOpenChange={setOpen}>
       <Command>
         <CommandInput placeholder={t('Type a command or search...')} />
         <CommandList>
@@ -68,7 +67,7 @@ export function CommandMenu(props: CommandMenuProps) {
                   if (navItem.url) {
                     return (
                       <CommandItem
-                        key={navItem.url}
+                        key={`${navItem.title}-${navItem.url}`}
                         value={navItem.title}
                         onSelect={() => {
                           runCommand(() => navigate({ to: navItem.url }))

@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -57,28 +56,28 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 		case errors.Is(err, model.ErrInvalidUserQuotaAdjustment):
 			params["failure_reason"] = "invalid_parameters"
 			if (req.Mode == "add" || req.Mode == "subtract") && req.Value <= 0 {
-				common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
+				common.ApiErrorT(c, "Quota change amount cannot be zero")
 			} else {
-				common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+				common.ApiErrorT(c, "Invalid parameters")
 			}
 		case errors.Is(err, model.ErrUserQuotaPermission):
 			params["failure_reason"] = "permission_denied"
-			common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
+			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		case errors.Is(err, gorm.ErrRecordNotFound) && common.IsDelegatedUserManager(c.GetInt("role")):
 			params["failure_reason"] = "permission_denied"
-			common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
+			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		case errors.Is(err, gorm.ErrRecordNotFound):
 			params["failure_reason"] = "target_not_found"
-			common.ApiErrorI18n(c, i18n.MsgUserNotExists)
+			common.ApiErrorT(c, "User does not exist")
 		case errors.Is(err, model.ErrWalletQuotaLimitExceeded):
 			params["failure_reason"] = "quota_limit_exceeded"
 			common.ApiError(c, err)
 		case errors.Is(err, model.ErrQuotaTransferInsufficient):
 			params["failure_reason"] = "insufficient_quota"
-			common.ApiErrorI18n(c, i18n.MsgQuotaInsufficient)
+			common.ApiErrorT(c, "Insufficient quota")
 		case errors.Is(err, model.ErrQuotaTransferUnavailable):
 			params["failure_reason"] = "transfer_unavailable"
-			common.ApiErrorI18n(c, i18n.MsgQuotaTransferUnavailable)
+			common.ApiErrorT(c, "Quota transfers are temporarily unavailable; retry after accounting has synchronized")
 		default:
 			params["failure_reason"] = "database_error"
 			common.ApiError(c, err)

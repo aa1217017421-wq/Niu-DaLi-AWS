@@ -199,6 +199,39 @@ func TestLegacyRejectReasonHandlesNullAdminInfo(t *testing.T) {
 	assert.Equal(t, "legacy-value", adminInfo["reject_reason"])
 }
 
+// TestUserErrorLogsKeepUpstreamErrors pins the user view of error logs: every
+// upstream diagnosis, including a rejected gateway key and an exhausted
+// upstream balance, reads as it was recorded. Only the channel name is dropped.
+func TestUserErrorLogsKeepUpstreamErrors(t *testing.T) {
+	diagnostic := Log{
+		ModelName:         "kimi-k3.1-pro",
+		Type:              LogTypeError,
+		RequestId:         "local-request",
+		UpstreamRequestId: "upstream-request",
+		ChannelId:         17,
+		ChannelName:       "private-provider",
+		Content:           "status_code=400, messages.content: image could not be read",
+		Other:             `{"status_code":400,"error_code":"invalid_request","error_type":"invalid_request_error","stream_status":{"status":"error","end_reason":"error","end_error":"upstream closed"}}`,
+	}
+	balance := diagnostic
+	balance.Content = "status_code=403, 用户额度不足, 剩余额度: ¥-0.003830"
+	balance.Other = `{"status_code":403,"error_code":"insufficient_user_quota","error_type":"new_api_error"}`
+	rejectedKey := diagnostic
+	rejectedKey.Content = "status_code=401, Invalid API key."
+	rejectedKey.Other = `{"status_code":401,"error_code":"invalid_api_key","error_type":"openai_error"}`
+
+	recorded := []Log{diagnostic, balance, rejectedKey}
+	shown := []*Log{&diagnostic, &balance, &rejectedKey}
+	formatUserLogs(shown, 0)
+
+	for i, log := range shown {
+		assert.Equal(t, recorded[i].Content, log.Content)
+		assert.JSONEq(t, recorded[i].Other, log.Other)
+		assert.Equal(t, "upstream-request", log.UpstreamRequestId)
+		assert.Empty(t, log.ChannelName)
+	}
+}
+
 func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 	const other = `{"public_id":9007199254740993,"admin_info":{"admin_id":9007199254740995},"root_info":{"generation":18446744073709551615}}`
 
@@ -241,4 +274,93 @@ func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 		FormatAdminLogs(adminLogs)
 		assert.Equal(t, unprivileged, adminLogs[0].Other)
 	})
+}
+
+// TestFormatViewerLogsHidesUpstreamAndPricing protects the read-only viewer
+// contract: usage counts stay visible while channel identity, upstream ids,
+// client IPs, ratio-bearing content and every non-usage metadata key go away.
+func TestFormatViewerLogsHidesUpstreamAndPricing(t *testing.T) {
+	other := common.MapToJsonStr(map[string]any{
+		"request_path":          "/v1/chat/completions",
+		"frt":                   321,
+		"cache_tokens":          40,
+		"cache_creation_tokens": 8,
+		"model_ratio":           2.5,
+		"completion_ratio":      4,
+		"group_ratio":           0.8,
+		"user_group_ratio":      0.6,
+		"cache_ratio":           0.1,
+		"model_price":           0.02,
+		"expr_b64":              "cHJpY2U=",
+		"is_model_mapped":       true,
+		"upstream_model_name":   "upstream-secret-model",
+		"channel_name":          "legacy-secret-channel",
+		"admin_info": map[string]any{
+			"use_channel": []int{3, 7},
+		},
+		"root_info": map[string]any{
+			"upstream_task_id": "upstream-private",
+		},
+	})
+	logs := []*Log{{
+		Type:              LogTypeConsume,
+		Username:          "alice",
+		ModelName:         "gpt-4o",
+		Quota:             1234,
+		PromptTokens:      100,
+		CompletionTokens:  50,
+		ChannelId:         7,
+		ChannelName:       "secret-channel",
+		UpstreamRequestId: "upstream-req-1",
+		Ip:                "203.0.113.9",
+		Content:           "模型倍率 2.50，补全倍率 4.00，分组倍率 0.80",
+		Other:             other,
+	}}
+
+	FormatViewerLogs(logs)
+
+	log := logs[0]
+	assert.Equal(t, "alice", log.Username)
+	assert.Equal(t, "gpt-4o", log.ModelName)
+	assert.Equal(t, 1234, log.Quota)
+	assert.Equal(t, 100, log.PromptTokens)
+	assert.Equal(t, 50, log.CompletionTokens)
+	assert.Zero(t, log.ChannelId)
+	assert.Empty(t, log.ChannelName)
+	assert.Empty(t, log.UpstreamRequestId)
+	assert.Empty(t, log.Ip)
+	assert.Empty(t, log.Content)
+
+	parsed, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"request_path":          "/v1/chat/completions",
+		"frt":                   float64(321),
+		"cache_tokens":          float64(40),
+		"cache_creation_tokens": float64(8),
+	}, parsed)
+}
+
+func TestFormatViewerLogsFailsClosedOnInvalidOther(t *testing.T) {
+	logs := []*Log{{Other: `{"model_ratio":2.5`}}
+
+	FormatViewerLogs(logs)
+
+	assert.Equal(t, "{}", logs[0].Other)
+}
+
+func TestIsViewerVisibleLogType(t *testing.T) {
+	cases := map[int]bool{
+		LogTypeUnknown: false,
+		LogTypeTopup:   false,
+		LogTypeConsume: true,
+		LogTypeManage:  false,
+		LogTypeSystem:  false,
+		LogTypeError:   false,
+		LogTypeRefund:  true,
+		LogTypeLogin:   false,
+	}
+	for logType, want := range cases {
+		assert.Equal(t, want, IsViewerVisibleLogType(logType), "log type %d", logType)
+	}
 }

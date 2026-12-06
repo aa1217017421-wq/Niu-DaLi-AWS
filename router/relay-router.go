@@ -105,14 +105,7 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter := relayV1Router.Group("")
 		httpRouter.Use(middleware.Distribute())
 
-		// claude related routes
-		// count_tokens is served locally: it validates the request and runs the
-		// local tokenizer without touching upstream or billing, so a client can
-		// size a prompt before paying for a Message.
-		httpRouter.POST("/messages/count_tokens", controller.CountClaudeTokens)
-		httpRouter.POST("/messages", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatClaude)
-		})
+		registerClaudeMessageRoutes(httpRouter)
 
 		// chat related routes
 		httpRouter.POST("/completions", func(c *gin.Context) {
@@ -130,6 +123,14 @@ func SetRelayRouter(router *gin.Engine) {
 		// alpha search related routes (Codex standalone web search)
 		httpRouter.POST("/alpha/search", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatOpenAIAlphaSearch)
+		})
+
+		// DeepSeek Search and Fetch API routes
+		httpRouter.POST("/tools/search", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatDeepSeekTools)
+		})
+		httpRouter.POST("/tools/fetch", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatDeepSeekTools)
 		})
 
 		// image related routes. /images/generations and /images/edits are
@@ -178,7 +179,6 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter.GET("/files", controller.RelayNotImplemented)
 		httpRouter.POST("/files", controller.RelayNotImplemented)
 		httpRouter.DELETE("/files/:id", controller.RelayNotImplemented)
-		httpRouter.GET("/files/:id", controller.RelayNotImplemented)
 		httpRouter.GET("/files/:id/content", controller.RelayNotImplemented)
 		httpRouter.POST("/fine-tunes", controller.RelayNotImplemented)
 		httpRouter.GET("/fine-tunes", controller.RelayNotImplemented)
@@ -187,6 +187,20 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter.GET("/fine-tunes/:id/events", controller.RelayNotImplemented)
 		httpRouter.DELETE("/models/:model", controller.RelayNotImplemented)
 	}
+
+	// Normalize the provider-style prefix before authorization, rate limiting,
+	// and path-aware channel selection so the alias has the canonical contract.
+	anthropicRouter := router.Group("/anthropic/v1")
+	anthropicRouter.Use(func(c *gin.Context) {
+		c.Request.URL.Path = strings.TrimPrefix(c.Request.URL.Path, "/anthropic")
+		c.Request.URL.RawPath = ""
+	})
+	anthropicRouter.Use(middleware.RouteTag("relay"))
+	anthropicRouter.Use(middleware.SystemPerformanceCheck())
+	anthropicRouter.Use(middleware.TokenAuth())
+	anthropicRouter.Use(middleware.ModelRequestRateLimit())
+	anthropicRouter.Use(middleware.Distribute())
+	registerClaudeMessageRoutes(anthropicRouter)
 
 	relayMjRouter := router.Group("/mj")
 	relayMjRouter.Use(middleware.RouteTag("relay"))
@@ -209,6 +223,14 @@ func SetRelayRouter(router *gin.Engine) {
 			c.Abort()
 		}
 	})
+	// Veo's :predictLongRunning goes to the plugin route that declares it (the
+	// google plugin's POST /v1beta/models/:model) before this group's auth,
+	// rate limit and channel selection; without one it stays with the relay.
+	relayGeminiRouter.Use(func(c *gin.Context) {
+		if strings.HasSuffix(c.Request.URL.Path, ":predictLongRunning") {
+			defaultPluginDispatcher.dispatch(c)
+		}
+	})
 	relayGeminiRouter.Use(middleware.RouteTag("relay"))
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
 	relayGeminiRouter.Use(middleware.TokenAuth())
@@ -220,6 +242,14 @@ func SetRelayRouter(router *gin.Engine) {
 			controller.Relay(c, types.RelayFormatGemini)
 		})
 	}
+}
+
+func registerClaudeMessageRoutes(router *gin.RouterGroup) {
+	// Token counting validates and tokenizes locally without an upstream call.
+	router.POST("/messages/count_tokens", controller.CountClaudeTokens)
+	router.POST("/messages", func(c *gin.Context) {
+		controller.Relay(c, types.RelayFormatClaude)
+	})
 }
 
 func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {

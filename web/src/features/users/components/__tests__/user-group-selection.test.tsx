@@ -126,7 +126,8 @@ it('loads user groups, excludes channel groups, and preserves an unlisted histor
       expect.objectContaining({
         id: targetUser.id,
         group: targetUser.group,
-      })
+      }),
+      {}
     )
   )
 })
@@ -156,7 +157,8 @@ it('lets an administrator add a channel access group and saves the full assignme
       expect.objectContaining({
         id: targetUser.id,
         user_groups: ['legacy-user-group', 'premium-user-group'],
-      })
+      }),
+      {}
     )
   )
 })

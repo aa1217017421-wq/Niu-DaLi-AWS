@@ -28,6 +28,8 @@ func GetFlowQuotaData(startTime int64, endTime int64, username string, userID in
 		return getRootFlowQuotaData(startTime, endTime, username)
 	case role >= common.RoleAdminUser:
 		return getAdminFlowQuotaData(startTime, endTime, username)
+	case role >= common.RoleViewerUser:
+		return getViewerFlowQuotaData(startTime, endTime, username)
 	default:
 		return getSelfFlowQuotaData(startTime, endTime, userID)
 	}
@@ -69,6 +71,25 @@ func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*
 		return nil, err
 	}
 	return rows, fillFlowChannelNames(rows)
+}
+
+// getViewerFlowQuotaData is the site-wide flow for read-only viewers. It never
+// selects channel_id, so upstream channels are absent from the projection.
+func getViewerFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
+	rows := make([]*FlowQuotaData, 0)
+	query := flowQuotaBaseQuery(startTime, endTime).
+		Select("user_id, username, use_group, model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
+	if username != "" {
+		query = query.Where("username = ?", username)
+	}
+	err := query.
+		Group("user_id, username, use_group, model_name").
+		Order("quota DESC").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func getRootFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {

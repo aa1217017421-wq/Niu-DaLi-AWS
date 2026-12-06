@@ -106,6 +106,9 @@ async function renderUserHierarchy(options?: {
         },
       }
     }
+    if (url === '/api/user_group/') {
+      return { data: { success: true, data: [] } }
+    }
     const parentID = Number(url.split('?')[0].split('/').at(-1))
     return {
       data: {

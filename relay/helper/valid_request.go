@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -17,6 +21,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dto.Request, err error) {
@@ -41,6 +46,8 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 		request, err = GetAndValidateResponsesCompactionRequest(c)
 	case types.RelayFormatOpenAIAlphaSearch:
 		request, err = GetAndValidateAlphaSearchRequest(c)
+	case types.RelayFormatDeepSeekTools:
+		request, err = GetAndValidateDeepSeekToolsRequest(c)
 
 	case types.RelayFormatOpenAIImage:
 		request, err = GetAndValidOpenAIImageRequest(c, relayMode)
@@ -60,7 +67,7 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 
 func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, error) {
 	audioRequest := &dto.AudioRequest{}
-	err := common.UnmarshalBodyReusable(c, audioRequest)
+	err := common.UnmarshalBodyReusableNoCopy(c, audioRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -82,9 +89,9 @@ func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, 
 
 func GetAndValidateRerankRequest(c *gin.Context) (*dto.RerankRequest, error) {
 	var rerankRequest *dto.RerankRequest
-	err := common.UnmarshalBodyReusable(c, &rerankRequest)
+	err := common.UnmarshalBodyReusableNoCopy(c, &rerankRequest)
 	if err != nil {
-		logger.LogError(c, fmt.Sprintf("getAndValidateTextRequest failed: %s", err.Error()))
+		logger.LogError(c, common.LogText("getAndValidateTextRequest failed: %s", err.Error()))
 		return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
@@ -99,9 +106,9 @@ func GetAndValidateRerankRequest(c *gin.Context) (*dto.RerankRequest, error) {
 
 func GetAndValidateEmbeddingRequest(c *gin.Context, relayMode int) (*dto.EmbeddingRequest, error) {
 	var embeddingRequest *dto.EmbeddingRequest
-	err := common.UnmarshalBodyReusable(c, &embeddingRequest)
+	err := common.UnmarshalBodyReusableNoCopy(c, &embeddingRequest)
 	if err != nil {
-		logger.LogError(c, fmt.Sprintf("getAndValidateTextRequest failed: %s", err.Error()))
+		logger.LogError(c, common.LogText("getAndValidateTextRequest failed: %s", err.Error()))
 		return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
@@ -134,7 +141,7 @@ func ExceedsMaxTokensLimit(values ...*uint) bool {
 
 func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest, error) {
 	request := &dto.OpenAIResponsesRequest{}
-	err := common.UnmarshalBodyReusable(c, request)
+	err := common.UnmarshalBodyReusableNoCopy(c, request)
 	if err != nil {
 		return nil, err
 	}
@@ -147,12 +154,20 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if ExceedsMaxTokensLimit(request.MaxOutputTokens) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
+	if err := validateSafetyIdentifier(c, request.SafetyIdentifier); err != nil {
+		return nil, err
+	}
+	if request.Reasoning != nil {
+		if err := validateKimiReasoningEffort(c, request.Model, "reasoning.effort", request.Reasoning.Effort); err != nil {
+			return nil, err
+		}
+	}
 	return request, nil
 }
 
 func GetAndValidateAlphaSearchRequest(c *gin.Context) (*dto.AlphaSearchRequest, error) {
 	request := &dto.AlphaSearchRequest{}
-	if err := common.UnmarshalBodyReusable(c, request); err != nil {
+	if err := common.UnmarshalBodyReusableNoCopy(c, request); err != nil {
 		return nil, err
 	}
 	if request.Model == "" {
@@ -170,9 +185,31 @@ func GetAndValidateAlphaSearchRequest(c *gin.Context) (*dto.AlphaSearchRequest, 
 	return request, nil
 }
 
+// GetAndValidateDeepSeekToolsRequest keeps the raw body for forwarding. The
+// upstream validates query/url itself, and no field changes the per-call price.
+func GetAndValidateDeepSeekToolsRequest(c *gin.Context) (*dto.DeepSeekToolsRequest, error) {
+	request := &dto.DeepSeekToolsRequest{}
+	if err := common.UnmarshalBodyReusableNoCopy(c, request); err != nil {
+		return nil, err
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	rawBody, err := storage.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if len(rawBody) == 0 {
+		return nil, errors.New("request body is empty")
+	}
+	request.RawBody = rawBody
+	return request, nil
+}
+
 func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIResponsesCompactionRequest, error) {
 	request := &dto.OpenAIResponsesCompactionRequest{}
-	if err := common.UnmarshalBodyReusable(c, request); err != nil {
+	if err := common.UnmarshalBodyReusableNoCopy(c, request); err != nil {
 		return nil, err
 	}
 	if request.Model == "" {
@@ -237,7 +274,7 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 		}
 		fallthrough
 	default:
-		err := common.UnmarshalBodyReusable(c, imageRequest)
+		err := common.UnmarshalBodyReusableNoCopy(c, imageRequest)
 		if err != nil {
 			return nil, err
 		}
@@ -343,7 +380,7 @@ func validateClaudeRequest(request *dto.ClaudeRequest) error {
 
 func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest, err error) {
 	textRequest = &dto.ClaudeRequest{}
-	err = common.UnmarshalBodyReusable(c, textRequest)
+	err = common.UnmarshalBodyReusableNoCopy(c, textRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +392,11 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
 		return nil, errors.New("max_tokens is invalid")
+	}
+	if !dto.IsKimiK31Model(textRequest.Model) {
+		textRequest.TTL = nil
+	} else if textRequest.TTL != nil && *textRequest.TTL != "5m" && *textRequest.TTL != "1h" {
+		return nil, requestFieldError(c, "ttl", "ttl must be 5m or 1h")
 	}
 	if err = validateClaudeRequest(textRequest); err != nil {
 		return nil, err
@@ -369,7 +411,7 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 
 func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenAIRequest, error) {
 	textRequest := &dto.GeneralOpenAIRequest{}
-	err := common.UnmarshalBodyReusable(c, textRequest)
+	err := common.UnmarshalBodyReusableNoCopy(c, textRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -389,6 +431,9 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	}
 	if textRequest.Model == "" {
 		return nil, errors.New("model is required")
+	}
+	if err := validateSafetyIdentifier(c, textRequest.SafetyIdentifier); err != nil {
+		return nil, err
 	}
 	if textRequest.WebSearchOptions != nil {
 		if textRequest.WebSearchOptions.SearchContextSize != "" {
@@ -415,6 +460,9 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 		if len(textRequest.Messages) == 0 && textRequest.Prefix == nil && textRequest.Suffix == nil {
 			return nil, errors.New("field messages is required")
 		}
+		if err := ValidateKimiChatRequest(c, textRequest); err != nil {
+			return nil, err
+		}
 	case relayconstant.RelayModeEmbeddings:
 	case relayconstant.RelayModeModerations:
 		if textRequest.Input == nil || textRequest.Input == "" {
@@ -428,9 +476,198 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	return textRequest, nil
 }
 
+// ValidateKimiChatRequest applies K3.1's model-specific contract both before
+// channel selection and after model mapping or protocol conversion. It also
+// rewrites the OpenAI-style reasoning_effort "none" into Kimi's native
+// thinking switch and drops tools that can never be called, which is what
+// re-encoded requests send upstream. Pass-through channels forward the
+// client body unchanged.
+func ValidateKimiChatRequest(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+	if !dto.IsKimiK31Model(request.Model) {
+		return nil
+	}
+	if err := validateKimiReasoningEffort(c, request.Model, "reasoning_effort", request.ReasoningEffort); err != nil {
+		return err
+	}
+	thinking := gjson.GetBytes(request.THINKING, "type").String()
+	if request.ReasoningEffort == "none" {
+		if thinking != "" && thinking != "disabled" {
+			return requestFieldError(c, "reasoning_effort", "reasoning_effort none conflicts with thinking type "+thinking)
+		}
+		if thinking == "" {
+			request.THINKING = []byte(`{"type":"disabled"}`)
+			thinking = "disabled"
+		}
+		request.ReasoningEffort = ""
+	}
+	thinkingDisabled := thinking == "disabled"
+	if strings.EqualFold(request.Model, "kimi-k3.1-pro-highspeed") {
+		temperature := 1.0
+		if thinkingDisabled {
+			temperature = 0.6
+		}
+		if request.Temperature != nil && *request.Temperature != temperature {
+			return requestFieldError(c, "temperature", fmt.Sprintf("temperature must be %g in this thinking mode", temperature))
+		}
+		if request.TopP != nil && *request.TopP != 0.95 {
+			return requestFieldError(c, "top_p", "top_p must be 0.95")
+		}
+	}
+
+	if mode := gjson.GetBytes(request.PromptCacheOptions, "mode"); mode.Exists() && mode.String() != "implicit" {
+		return requestFieldError(c, "prompt_cache_options.mode", "prompt_cache_options.mode must be implicit")
+	}
+	if ttl := gjson.GetBytes(request.PromptCacheOptions, "ttl"); ttl.Exists() && ttl.String() != "5m" && ttl.String() != "1h" {
+		return requestFieldError(c, "prompt_cache_options.ttl", "prompt_cache_options.ttl must be 5m or 1h")
+	}
+	// Kimi enables thinking by default, including when its controls are omitted.
+	if tool, ok := request.ToolChoice.(map[string]any); ok && tool["type"] == "function" && !thinkingDisabled {
+		return requestFieldError(c, "tool_choice", "tool_choice cannot name a function when thinking is enabled")
+	}
+	if err := dropUncallableKimiTools(c, request); err != nil {
+		return err
+	}
+	for i := range request.Messages {
+		message := &request.Messages[i]
+		if message.Role == "developer" {
+			field := fmt.Sprintf("messages[%d].role", i)
+			return requestFieldError(c, field, "the developer role is unsupported; use system instead")
+		}
+		if message.IsStringContent() {
+			continue
+		}
+		for _, content := range message.ParseContent() {
+			if content.Type != dto.ContentTypeImageURL {
+				continue
+			}
+			image := content.GetImageMedia()
+			if image == nil || !(strings.HasPrefix(image.Url, "data:") || strings.HasPrefix(image.Url, "http://") || strings.HasPrefix(image.Url, "https://")) {
+				field := fmt.Sprintf("messages[%d].content", i)
+				return requestFieldError(c, field, "image_url must be an HTTP(S) URL or a data URL")
+			}
+		}
+	}
+	return nil
+}
+
+// dropUncallableKimiTools removes function tools that can never be called
+// because a required argument must take a value from an empty enum, and
+// removes optional properties whose enum is empty. Moonshot rejects any tool
+// schema containing `enum: []`, while the model could never produce valid
+// arguments for it anyway. Forcing a call to a dropped tool is an error.
+func dropUncallableKimiTools(c *gin.Context, request *dto.GeneralOpenAIRequest) error {
+	if len(request.Tools) == 0 {
+		return nil
+	}
+	var dropped []string
+	callable := make([]dto.ToolCallRequest, 0, len(request.Tools))
+	for _, tool := range request.Tools {
+		var schema, original map[string]any
+		if tool.Type != "function" || common.Unmarshal(tool.Function.Parameters, &schema) != nil || schema == nil {
+			callable = append(callable, tool)
+			continue
+		}
+		_ = common.Unmarshal(tool.Function.Parameters, &original)
+		if !kimiSchemaSatisfiable(schema) {
+			dropped = append(dropped, tool.Function.Name)
+			continue
+		}
+		// Re-encode only when optional empty-enum properties were removed, so
+		// untouched schemas keep the client's property order.
+		if !reflect.DeepEqual(schema, original) {
+			encoded, err := common.Marshal(schema)
+			if err != nil {
+				return requestFieldError(c, "tools", "tool "+tool.Function.Name+" parameters could not be encoded")
+			}
+			tool.Function.Parameters = encoded
+		}
+		callable = append(callable, tool)
+	}
+	if len(dropped) == 0 {
+		// Keep any schema rewritten above even when no tool was dropped.
+		request.Tools = callable
+		return nil
+	}
+	reason := " requires a value from an empty enum, so it can never be called"
+	if choice, ok := request.ToolChoice.(map[string]any); ok {
+		function, _ := choice["function"].(map[string]any)
+		name, _ := function["name"].(string)
+		if slices.Contains(dropped, name) {
+			return requestFieldError(c, "tool_choice", "tool_choice names function "+name+", which"+reason)
+		}
+	}
+	request.Tools = callable
+	if len(callable) > 0 {
+		return nil
+	}
+	if request.ToolChoice == "required" {
+		return requestFieldError(c, "tool_choice", "tool_choice is required, but every tool"+reason)
+	}
+	request.Tools = nil
+	request.ToolChoice = nil
+	return nil
+}
+
+// kimiSchemaSatisfiable reports whether some value can satisfy an object
+// property schema, deleting optional properties that no value can satisfy.
+// Only empty enums reached through properties are recognized.
+func kimiSchemaSatisfiable(schema map[string]any) bool {
+	if enum, ok := schema["enum"].([]any); ok && len(enum) == 0 {
+		return false
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	required, _ := schema["required"].([]any)
+	for name, property := range properties {
+		propertySchema, ok := property.(map[string]any)
+		if !ok || kimiSchemaSatisfiable(propertySchema) {
+			continue
+		}
+		if slices.Contains(required, any(name)) {
+			return false
+		}
+		delete(properties, name)
+	}
+	return true
+}
+
+func validateSafetyIdentifier(c *gin.Context, identifier json.RawMessage) error {
+	if len(identifier) == 0 {
+		return nil
+	}
+	switch common.GetJsonType(identifier) {
+	case "string", "null":
+		return nil
+	default:
+		return requestFieldError(c, "safety_identifier", "safety_identifier must be a string or null")
+	}
+}
+
+func validateKimiReasoningEffort(c *gin.Context, model, field, effort string) error {
+	if !dto.IsKimiK31Model(model) {
+		return nil
+	}
+	// "none" is the OpenAI-compatible way to turn thinking off.
+	switch effort {
+	case "", "none", "low", "high", "max":
+		return nil
+	default:
+		return requestFieldError(c, field, field+" must be one of: none, low, high, max")
+	}
+}
+
+func requestFieldError(c *gin.Context, field, message string) error {
+	common.SetContextKey(c, constant.ContextKeyPublicRequestValidationError, true)
+	return types.WithOpenAIError(types.OpenAIError{
+		Message: message,
+		Type:    "invalid_request_error",
+		Param:   field,
+		Code:    string(types.ErrorCodeInvalidRequest),
+	}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+}
+
 func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error) {
 	request := &dto.GeminiChatRequest{}
-	err := common.UnmarshalBodyReusable(c, request)
+	err := common.UnmarshalBodyReusableNoCopy(c, request)
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +687,7 @@ func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error)
 
 func GetAndValidateGeminiEmbeddingRequest(c *gin.Context) (*dto.GeminiEmbeddingRequest, error) {
 	request := &dto.GeminiEmbeddingRequest{}
-	err := common.UnmarshalBodyReusable(c, request)
+	err := common.UnmarshalBodyReusableNoCopy(c, request)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +696,7 @@ func GetAndValidateGeminiEmbeddingRequest(c *gin.Context) (*dto.GeminiEmbeddingR
 
 func GetAndValidateGeminiBatchEmbeddingRequest(c *gin.Context) (*dto.GeminiBatchEmbeddingRequest, error) {
 	request := &dto.GeminiBatchEmbeddingRequest{}
-	err := common.UnmarshalBodyReusable(c, request)
+	err := common.UnmarshalBodyReusableNoCopy(c, request)
 	if err != nil {
 		return nil, err
 	}

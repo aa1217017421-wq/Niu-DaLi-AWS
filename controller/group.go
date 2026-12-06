@@ -47,8 +47,9 @@ func GetUserGroups(c *gin.Context) {
 	userGroup := ""
 	var userGroups []string
 	var userUsableGroups map[string]string
-	if userId == 0 {
-		// This endpoint remains public for login and registration flows.
+	if userId <= 0 {
+		// /api/user/groups is public, so anonymous requests (login and
+		// registration flows) have no user id and use the public groups.
 		userUsableGroups = service.GetUserUsableGroups(userGroup)
 	} else {
 		user, err := model.GetUserCache(userId)
@@ -71,7 +72,7 @@ func GetUserGroups(c *gin.Context) {
 	}
 	if _, ok := userUsableGroups["auto"]; ok {
 		usableGroups["auto"] = map[string]any{
-			"ratio": "自动",
+			"ratio": "auto",
 			"desc":  setting.GetUsableGroupDescription("auto"),
 		}
 	}

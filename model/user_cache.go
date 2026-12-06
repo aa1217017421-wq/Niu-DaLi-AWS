@@ -3,7 +3,6 @@ package model
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -12,20 +11,33 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const userCacheSchemaVersion = 3
+// Version 4 carries both inherited UserGroups and the integrity MAC.
+const userCacheSchemaVersion = 4
 
 type UserBase struct {
-	Id          int      `json:"id"`
-	Group       string   `json:"group"`
-	UserGroups  []string `json:"user_groups"`
-	Email       string   `json:"email"`
-	Quota       int      `json:"quota"`
-	Status      int      `json:"status"`
-	Role        int      `json:"role"`
-	Username    string   `json:"username"`
-	Setting     string   `json:"setting"`
-	AuthVersion int64    `json:"-"`
-	CacheSchema int      `json:"-"`
+	Id             int      `json:"id"`
+	Group          string   `json:"group"`
+	UserGroups     []string `json:"user_groups"`
+	Email          string   `json:"email"`
+	Quota          int      `json:"quota"`
+	Status         int      `json:"status"`
+	Role           int      `json:"role"`
+	Username       string   `json:"username"`
+	Setting        string   `json:"setting"`
+	AuthVersion    int64    `json:"-"`
+	CacheSchema    int      `json:"-"`
+	CacheExpiresAt int64    `json:"-"`
+	CacheMAC       string   `json:"-"`
+}
+
+func (user UserBase) cacheMAC() (string, error) {
+	user.Quota = 0
+	return authCacheMAC(getUserCacheKey(user.Id), struct {
+		User           UserBase
+		AuthVersion    int64
+		CacheSchema    int
+		CacheExpiresAt int64
+	}{user, user.AuthVersion, user.CacheSchema, user.CacheExpiresAt})
 }
 
 func (user *UserBase) WriteContext(c *gin.Context) {
@@ -43,7 +55,7 @@ func (user *UserBase) GetSetting() dto.UserSetting {
 	if user.Setting != "" {
 		err := common.Unmarshal([]byte(user.Setting), &setting)
 		if err != nil {
-			common.SysLog("failed to unmarshal setting: " + err.Error())
+			common.SysLog(common.LogText("failed to unmarshal setting: %s", err.Error()))
 		}
 	}
 	return setting
@@ -114,7 +126,7 @@ func GetUserCache(userId int) (*UserBase, error) {
 			if errors.Is(err, ErrUserAuthCachePending) {
 				return nil, err
 			}
-			common.SysLog("failed to synchronously populate user cache: " + err.Error())
+			common.SysLog(common.LogText("failed to synchronously populate user cache: %s", err.Error()))
 		}
 	}
 	return user.ToBaseUser(), nil
@@ -132,6 +144,10 @@ func cacheGetUserBase(userId int) (*UserBase, error) {
 	}
 	if userCache.Id != userId || userCache.CacheSchema != userCacheSchemaVersion || userCache.AuthVersion <= 0 {
 		return nil, fmt.Errorf("user cache schema is stale")
+	}
+	mac, err := userCache.cacheMAC()
+	if err != nil || !validAuthCacheMAC(mac, userCache.CacheMAC, userCache.CacheExpiresAt) {
+		return nil, fmt.Errorf("user cache integrity check failed")
 	}
 	floor, err := getUserAuthVersionFloor(userId)
 	if err != nil {
@@ -166,7 +182,7 @@ func syncCreditUserQuotaCache(userId int, quota int, operation string) {
 		return
 	}
 	if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
-		common.SysLog(fmt.Sprintf("failed to sync %s credit to user quota cache: %s", operation, err.Error()))
+		common.SysLog(common.LogText("failed to sync %s credit to user quota cache: %s", operation, err.Error()))
 	}
 }
 
@@ -203,74 +219,10 @@ func getUserSettingCache(userId int) (dto.UserSetting, error) {
 	return cache.GetSetting(), nil
 }
 
-// RefreshUserGroupCache writes authoritative group access into the user hash
-// without changing the user's authentication version or overwriting quota.
+// RefreshUserGroupCache publishes current user metadata, including inherited
+// group access, after a group change.
 func RefreshUserGroupCache(userId int) error {
-	if !common.RedisEnabled {
-		return nil
-	}
-	if userId <= 0 {
-		return fmt.Errorf("invalid user id")
-	}
-	authoritative, err := GetUserById(userId, false)
-	if err != nil {
-		return err
-	}
-	// Group transitions intentionally keep the same authentication version. A
-	// delayed refresh can therefore arrive after a newer one and still pass the
-	// auth-version fence. Re-read after each write and repair stale group access.
-	for range 3 {
-		if err := populateUserCache(*authoritative); err != nil {
-			return err
-		}
-
-		verified, err := GetUserById(userId, false)
-		if err != nil {
-			return err
-		}
-		if verified.AuthVersion == authoritative.AuthVersion && verified.Group == authoritative.Group &&
-			slices.Equal(verified.UserGroups, authoritative.UserGroups) {
-			return nil
-		}
-		authoritative = verified
-	}
-
-	// Preserve the freshest snapshot observed even when the row was too busy to
-	// stabilize within the bounded retries. Returning an error lets best-effort
-	// callers emit an operation-specific warning.
-	if err := populateUserCache(*authoritative); err != nil {
-		return err
-	}
-	return fmt.Errorf("user group changed repeatedly during cache refresh")
-}
-
-func updateUserEmailCache(userId int, email string) error {
-	return updateUserCacheField(userId, "Email", email)
-}
-
-func updateUserNameCache(userId int, username string) error {
-	return updateUserCacheField(userId, "Username", username)
-}
-
-func updateUserSettingCache(userId int, setting string) error {
-	return updateUserCacheField(userId, "Setting", setting)
-}
-
-// updateUserCacheField prevents individual cache refreshes from bypassing the
-// auth-version fence. It intentionally does nothing when the complete hash is
-// absent; the next GetUserCache call will repopulate it from the database.
-func updateUserCacheField(userId int, field string, value any) error {
-	if !common.RedisEnabled {
-		return nil
-	}
-	var user User
-	if err := DB.Select("id", "auth_version").Where("id = ?", userId).First(&user).Error; err != nil {
-		return err
-	}
-	if user.AuthVersion <= 0 {
-		return fmt.Errorf("invalid user auth version")
-	}
-	return updateUserCacheFieldAtVersion(userId, field, value, user.AuthVersion)
+	return PublishUserAuthCache(userId)
 }
 
 // GetUserLanguage returns the user's language preference from cache

@@ -491,5 +491,112 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
-	require.Contains(t, recorder.Body.String(), "已有通道测试任务正在运行或等待中")
+	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
+}
+
+func TestValidateChannelVertexRegion(t *testing.T) {
+	tests := []struct {
+		name    string
+		region  string
+		wantErr string
+	}{
+		{name: "plain region", region: "us-central1"},
+		{name: "global endpoint", region: "global"},
+		{name: "model region map", region: `{"default": "us-central1", "claude-sonnet-4": "us-east5"}`},
+		{name: "empty", region: "", wantErr: "Deployment region cannot be empty"},
+		{name: "map without default", region: `{"claude-sonnet-4": "us-east5"}`, wantErr: "must include a default field"},
+		{name: "broken map", region: `{"default": "us-central1"`, wantErr: "must be valid JSON"},
+		{name: "two regions without map", region: "us-central1 us-east5", wantErr: "单个地区"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			channel := &model.Channel{Type: constant.ChannelTypeVertexAi, Other: test.region}
+
+			err := validateChannel(channel, false)
+
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateChannelVertexSDKCredentials(t *testing.T) {
+	userKey := `{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"1//token","quota_project_id":"p1"}`
+	noProjectKey := `{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"1//token"}`
+	serviceAccountKey := `{"type":"service_account","project_id":"p2","private_key":"k","client_email":"sa@p2.iam.gserviceaccount.com"}`
+	tests := []struct {
+		name    string
+		key     string
+		wantErr string
+	}{
+		{name: "two user credentials back to back", key: userKey + "\n" + userKey},
+		{name: "no new key while editing", key: ""},
+		{name: "second credential without a project", key: userKey + "\n" + noProjectKey, wantErr: "第 2 个 SDK 凭据无效：SDK credentials need quota_project_id"},
+		{name: "service account key under SDK", key: serviceAccountKey, wantErr: `第 1 个 SDK 凭据无效：SDK credentials must be gcloud user credentials with "type": "authorized_user", got "service_account"`},
+		{name: "not JSON", key: "ya29.token", wantErr: "Vertex AI 密钥必须是 JSON 对象"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			channel := &model.Channel{Type: constant.ChannelTypeVertexAi, Other: "global", Key: test.key}
+			channel.SetOtherSettings(dto.ChannelOtherSettings{VertexKeyType: dto.VertexKeyTypeSDK})
+
+			err := validateChannel(channel, false)
+
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestGetVertexArrayKeysAcceptsArraysAndObjectSequences(t *testing.T) {
+	// The private key holds escaped newlines and braces that must not split keys.
+	keyA := `{"type":"service_account","project_id":"a","private_key":"-----BEGIN PRIVATE KEY-----\nab{c}\"d\n-----END PRIVATE KEY-----\n"}`
+	keyB := `{"type":"service_account","project_id":"b"}`
+	prettyB := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"b\"\n}"
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{name: "json array", input: "[" + keyA + "," + keyB + "]", want: []string{keyA, keyB}},
+		{name: "single object", input: keyA, want: []string{keyA}},
+		{name: "one object per line", input: keyA + "\n" + keyB + "\n", want: []string{keyA, keyB}},
+		{name: "pretty printed objects", input: keyA + "\n\n" + prettyB, want: []string{keyA, keyB}},
+		{name: "comma separated objects", input: keyA + ",\n" + keyB, want: []string{keyA, keyB}},
+		{name: "empty", input: "  \n", want: nil},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			keys, _, err := getVertexArrayKeys(test.input)
+
+			require.NoError(t, err)
+			require.Len(t, keys, len(test.want))
+			for i, want := range test.want {
+				var gotKey, wantKey map[string]any
+				require.NoError(t, common.Unmarshal([]byte(keys[i]), &gotKey))
+				require.NoError(t, common.Unmarshal([]byte(want), &wantKey))
+				assert.Equal(t, wantKey, gotKey)
+				assert.NotContains(t, keys[i], "\n", "each key is stored on its own line")
+			}
+		})
+	}
+
+	for _, input := range []string{
+		keyA + "\nnot-json",
+		`{"type":"service_account"`,
+		`{"type": service_account}`,
+		"[" + keyA,
+	} {
+		_, _, err := getVertexArrayKeys(input)
+		assert.Error(t, err, input)
+	}
 }

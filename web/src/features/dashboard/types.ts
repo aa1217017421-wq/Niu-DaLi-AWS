@@ -28,6 +28,8 @@ export interface QuotaDataItem {
   username?: string
   model_name?: string
   created_at: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
   token_used?: number
   count?: number
   quota?: number
@@ -52,7 +54,7 @@ export type FlowMetric = 'quota' | 'tokens' | 'requests'
 
 export type FlowOverflowMode = 'aggregate' | 'hide'
 
-export type FlowRole = 'user' | 'admin' | 'root'
+export type FlowRole = 'user' | 'viewer' | 'admin' | 'root'
 
 export type FlowNodeKind =
   | 'user'

@@ -25,14 +25,15 @@ import { useAuthStore } from '@/stores/auth-store'
 import type { ChannelAffinityInfo } from '../types'
 
 export type LogsViewScope = 'all' | 'self'
-export type LogsViewAccess = 'self' | 'admin' | 'root'
+export type LogsViewAccess = 'self' | 'viewer' | 'admin' | 'root'
 
 export function resolveLogsViewAccess(
   role: number,
   viewScope: LogsViewScope
 ): LogsViewAccess {
-  if (viewScope !== 'all' || role < ROLE.ADMIN) return 'self'
-  return role === ROLE.SUPER_ADMIN ? 'root' : 'admin'
+  if (viewScope !== 'all' || role < ROLE.VIEWER) return 'self'
+  if (role === ROLE.SUPER_ADMIN) return 'root'
+  return role >= ROLE.ADMIN ? 'admin' : 'viewer'
 }
 
 interface UsageLogsContextValue {
@@ -94,25 +95,35 @@ export function useUsageLogsContext() {
 }
 
 /**
- * Resolves the effective admin scope for usage logs: whether the current
- * user is allowed to view all users' logs (`canManageScope`), and whether
- * their current view preference (`viewScope`) has that scope active
- * (`isAdminView`). Data fetching and admin-only UI should key off
- * `isAdminView` rather than raw role, so an admin who switches to "only
- * mine" is treated exactly like a regular user for that view.
+ * Resolves the effective scope for usage logs: whether the current user is
+ * allowed to view all users' logs (`canManageScope`), and what their current
+ * view preference (`viewScope`) unlocks:
+ * - `isSiteView`: fetch site-wide logs and show who made each request. True
+ *   for read-only admins (viewers) as well as admins.
+ * - `isAdminView`: admin-only UI such as channels, operator details and the
+ *   user detail dialog. Viewers never get it; the backend redacts upstream
+ *   details for them regardless.
+ * Key off these flags rather than raw role, so an admin who switches to
+ * "only mine" is treated exactly like a regular user for that view.
  */
 export function useLogsViewScope() {
   const role = useAuthStore((state) => state.auth.user?.role ?? ROLE.GUEST)
   const { viewScope, setViewScope } = useUsageLogsContext()
-  const canManageScope = role >= ROLE.ADMIN
+  const canManageScope = role >= ROLE.VIEWER
+  // Task and drawing logs carry upstream payloads, so their site-wide scope
+  // stays admin-only.
+  const canManageTaskScope = role >= ROLE.ADMIN
   const viewAccess = resolveLogsViewAccess(role, viewScope)
-  const isAdminView = viewAccess !== 'self'
+  const isSiteView = viewAccess !== 'self'
+  const isAdminView = viewAccess === 'admin' || viewAccess === 'root'
   const isRootView = viewAccess === 'root'
 
   return {
     canManageScope,
+    canManageTaskScope,
     viewScope,
     setViewScope,
+    isSiteView,
     isAdminView,
     isRootView,
     viewAccess,

@@ -91,6 +91,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     [logCategory]
   )
   const {
+    isSiteView,
     isAdminView: isAdmin,
     isRootView: isRoot,
     viewAccess,
@@ -150,6 +151,10 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
               searchKey: 'channel',
               type: 'string' as const,
             },
+          ]
+        : []),
+      ...(isSiteView
+        ? [
             {
               columnId: 'username',
               searchKey: 'username',
@@ -175,6 +180,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       const result = await fetchLogsByCategory({
         logCategory,
         isAdmin,
+        isSiteView,
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
@@ -203,7 +209,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     logCategory,
     isAdmin,
     isRoot,
-    showBillingSource
+    showBillingSource,
+    isSiteView
   )
   const isLoadingData = isLoading || (isFetching && !data)
 

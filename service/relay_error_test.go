@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
@@ -105,6 +106,7 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	notifyLimitStore.Delete(notifyKey)
 	t.Cleanup(func() { notifyLimitStore.Delete(notifyKey) })
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://private.example.com")
 	apiErr := types.NewErrorWithStatusCode(errors.New("upstream https://private.example.com/path?token=review-token api_key:review-secret"), types.ErrorCodeChannelNoAvailableKey, http.StatusUnauthorized)
 	ProcessChannelError(c, types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, apiErr, nil)
 	var notification WebhookPayload
@@ -123,6 +125,72 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	assert.NotContains(t, notification.Content, "review-token")
 	assert.NotContains(t, notification.Content, "review-secret")
 	assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+}
+
+// Only addresses the admin configured are masked: a channel on the base URL
+// new-api presets reaches a public official endpoint, and so do adaptors that
+// build official endpoints themselves.
+func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		channelType int
+		baseURL     string
+		origin      string
+		proxyEnv    string
+		message     string
+		want        string
+	}{
+		{
+			name:        "preset base URL stays readable",
+			channelType: constant.ChannelTypeAnthropic,
+			baseURL:     "https://api.anthropic.com",
+			origin:      "https://api.anthropic.com",
+			message:     "request to https://api.anthropic.com/v1/messages failed, see https://platform.claude.com/docs/en/build-with-claude/task-budgets",
+			want:        "request to https://api.anthropic.com/v1/messages failed, see https://platform.claude.com/docs/en/build-with-claude/task-budgets",
+		},
+		{
+			name:        "official endpoint built by the adaptor stays readable",
+			channelType: constant.ChannelTypeVertexAi,
+			origin:      "https://us-central1-aiplatform.googleapis.com",
+			message:     "request to https://us-central1-aiplatform.googleapis.com/v1/projects failed",
+			want:        "request to https://us-central1-aiplatform.googleapis.com/v1/projects failed",
+		},
+		{
+			name:        "configured base URL is masked",
+			channelType: constant.ChannelTypeOpenAI,
+			baseURL:     "https://relay.private.example",
+			origin:      "https://relay.private.example",
+			message:     "request to https://relay.private.example/v1/chat/completions failed",
+			want:        "request to https://***.example/***/***/*** failed",
+		},
+		{
+			name:        "absolute Advanced Custom route is masked",
+			channelType: constant.ChannelTypeAdvancedCustom,
+			origin:      "https://route.private.example",
+			message:     "dial tcp: lookup route.private.example: no such host",
+			want:        "dial tcp: lookup ***.***.example: no such host",
+		},
+		{
+			name:        "environment proxy is masked on a preset channel",
+			channelType: constant.ChannelTypeAnthropic,
+			baseURL:     "https://api.anthropic.com",
+			proxyEnv:    "http://egress.private.invalid:8080",
+			message:     "proxyconnect tcp: dial tcp: lookup egress.private.invalid: no such host",
+			want:        "proxyconnect tcp: dial tcp: lookup ***.***.invalid: no such host",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HTTPS_PROXY", tc.proxyEnv)
+			t.Setenv("HTTP_PROXY", "")
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channelType)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, tc.baseURL)
+			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, tc.origin)
+			apiErr := types.NewErrorWithStatusCode(errors.New(tc.message), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+
+			assert.Equal(t, tc.want, apiErr.ToOpenAIError(common.UpstreamAddresses(c)...).Message)
+		})
+	}
 }
 
 func TestDecideRelayRetryReasons(t *testing.T) {
@@ -210,4 +278,173 @@ func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {
 	other := model.NewLogOther()
 	AppendRelayLogAdminInfo(untouched, nil, other)
 	assert.NotContains(t, other.Snapshot()["admin_info"], "request_policy", "requests without decisions do not carry an empty record")
+}
+
+func TestIsBalanceExhaustedError(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		msg    string
+		want   bool
+	}{
+		{name: "anthropic credit balance", status: http.StatusBadRequest, msg: "Your credit balance is too low to access the Anthropic API.", want: true},
+		{name: "openai insufficient quota", status: http.StatusTooManyRequests, msg: "You exceeded your current quota, please check your plan and billing details. (insufficient_quota)", want: true},
+		{name: "payment required status", status: http.StatusPaymentRequired, msg: "Insufficient Balance", want: true},
+		{name: "chinese balance message", status: http.StatusForbidden, msg: "账户余额不足，请充值", want: true},
+		{name: "invalid key", status: http.StatusUnauthorized, msg: "Incorrect API key provided", want: false},
+		{name: "rate limited", status: http.StatusTooManyRequests, msg: "Rate limit reached for requests", want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := types.NewErrorWithStatusCode(errors.New(test.msg), types.ErrorCodeBadResponseStatusCode, test.status)
+			assert.Equal(t, test.want, IsBalanceExhaustedError(err))
+		})
+	}
+}
+
+func TestKeyBalanceFailureThresholdCountsConsecutiveFailuresPerKey(t *testing.T) {
+	previous := operation_setting.MultiKeyBalanceFailureThreshold
+	operation_setting.MultiKeyBalanceFailureThreshold = 3
+	const channelId = 900001
+	t.Cleanup(func() {
+		operation_setting.MultiKeyBalanceFailureThreshold = previous
+		ResetKeyBalanceFailures(channelId, "key-a")
+		ResetKeyBalanceFailures(channelId, "key-b")
+	})
+
+	for want := 1; want <= 2; want++ {
+		failures, reached := ReachedKeyBalanceFailureThreshold(channelId, "key-a")
+		assert.Equal(t, want, failures)
+		assert.False(t, reached)
+	}
+	// A success in between breaks the streak.
+	ResetKeyBalanceFailures(channelId, "key-a")
+	assert.Equal(t, 0, KeyBalanceFailures(channelId, "key-a"))
+
+	// Another key of the same channel keeps its own count.
+	failures, reached := ReachedKeyBalanceFailureThreshold(channelId, "key-b")
+	assert.Equal(t, 1, failures)
+	assert.False(t, reached)
+
+	for want := 1; want <= 3; want++ {
+		failures, reached = ReachedKeyBalanceFailureThreshold(channelId, "key-a")
+		assert.Equal(t, want, failures)
+		assert.Equal(t, want == 3, reached)
+	}
+	// Reaching the threshold clears the count for a later re-enable.
+	assert.Equal(t, 0, KeyBalanceFailures(channelId, "key-a"))
+	assert.Equal(t, 1, KeyBalanceFailures(channelId, "key-b"))
+}
+
+func TestProcessChannelErrorDisablesMultiKeyKeyOnlyAfterBalanceThreshold(t *testing.T) {
+	previousDB, previousType := model.DB, common.MainDatabaseType()
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	previousAutoDisable, previousErrorLog := common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled
+	previousThreshold := operation_setting.MultiKeyBalanceFailureThreshold
+	previousCodes := operation_setting.AutomaticDisableStatusCodesToString()
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = previousAutoDisable, previousErrorLog
+		operation_setting.MultiKeyBalanceFailureThreshold = previousThreshold
+		require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString(previousCodes))
+	})
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}))
+	model.DB = database
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
+	common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = true, false
+	operation_setting.MultiKeyBalanceFailureThreshold = 2
+	require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString("401,402"))
+	require.NoError(t, database.Create(&model.User{Username: "strike-test-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled}).Error)
+	channel := &model.Channel{
+		Name: "multi-key-strikes", Key: "key-a\nkey-b", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "test-model",
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2},
+	}
+	require.NoError(t, channel.Insert())
+	t.Cleanup(func() {
+		ResetKeyBalanceFailures(channel.Id, "key-a")
+		ResetKeyBalanceFailures(channel.Id, "key-b")
+	})
+	keyStatus := func(index int) int {
+		loaded, err := model.GetChannelById(channel.Id, true)
+		require.NoError(t, err)
+		if status, ok := loaded.ChannelInfo.MultiKeyStatusList[index]; ok {
+			return status
+		}
+		return common.ChannelStatusEnabled
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	channelError := func(key string) types.ChannelError {
+		return types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, IsMultiKey: true, UsingKey: key, AutoBan: true}
+	}
+	balanceErr := types.NewErrorWithStatusCode(errors.New("Insufficient Balance"), types.ErrorCodeBadResponseStatusCode, http.StatusPaymentRequired)
+
+	// First balance failure only counts; no disable is scheduled.
+	ProcessChannelError(c, channelError("key-a"), balanceErr, nil)
+	assert.Equal(t, 1, KeyBalanceFailures(channel.Id, "key-a"))
+
+	// Second consecutive failure reaches the threshold and disables only key-a.
+	ProcessChannelError(c, channelError("key-a"), balanceErr, nil)
+	require.Eventually(t, func() bool { return keyStatus(0) == common.ChannelStatusAutoDisabled }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, common.ChannelStatusEnabled, keyStatus(1))
+	assert.Equal(t, 0, KeyBalanceFailures(channel.Id, "key-a"))
+
+	// A non-balance disable error still disables its key on the first failure.
+	invalidKeyErr := types.NewErrorWithStatusCode(errors.New("Incorrect API key provided"), types.ErrorCodeBadResponseStatusCode, http.StatusUnauthorized)
+	ProcessChannelError(c, channelError("key-b"), invalidKeyErr, nil)
+	require.Eventually(t, func() bool { return keyStatus(1) == common.ChannelStatusAutoDisabled }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 0, KeyBalanceFailures(channel.Id, "key-b"))
+}
+
+// Automatic disabling only reacts to failures that say something about the
+// channel. Errors new-api raised itself before or without an upstream answer
+// never disable it, even when their text matches a disable keyword, while
+// upstream credential failures and channel errors still do.
+func TestShouldDisableChannelIgnoresLocalErrors(t *testing.T) {
+	previousAutoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = previousAutoDisable })
+	upstreamKeyErr := types.WithOpenAIError(types.OpenAIError{Message: "Incorrect API key provided", Type: "invalid_request_error", Code: "invalid_api_key"}, http.StatusUnauthorized)
+	for _, tc := range []struct {
+		name        string
+		err         *types.NewAPIError
+		source      string
+		wantDisable bool
+		wantRetry   bool
+	}{
+		{name: "upstream invalid key", err: upstreamKeyErr, source: "upstream", wantDisable: true, wantRetry: true},
+		{name: "upstream keyword in a 403 response", err: types.NewOpenAIError(errors.New("Permission denied"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden), source: "upstream", wantDisable: true, wantRetry: true},
+		{name: "upstream keyword in an adaptor-parsed body", err: types.NewError(errors.New("Your credit balance is too low"), types.ErrorCodeBadResponseBody), source: "upstream", wantDisable: true, wantRetry: false},
+		{name: "channel key error", err: types.NewError(errors.New("invalid auth"), types.ErrorCodeChannelInvalidKey), source: "channel", wantDisable: true, wantRetry: true},
+		{name: "channel model mapping error", err: types.NewError(errors.New("bad mapping"), types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry()), source: "channel", wantDisable: true, wantRetry: true},
+		{name: "local 401 from request conversion", err: types.NewErrorWithStatusCode(errors.New("bad image"), types.ErrorCodeConvertRequestFailed, http.StatusUnauthorized), source: "local", wantDisable: false, wantRetry: true},
+		{name: "local error carrying a disable keyword from client input", err: types.NewError(errors.New("fetch https://x.invalid/Permission denied failed"), types.ErrorCodeConvertRequestFailed), source: "local", wantDisable: false, wantRetry: true},
+		{name: "override condition type mismatch", err: types.NewErrorWithStatusCode(errors.New("comparison failed for path temperature"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry()), source: "local", wantDisable: false, wantRetry: false},
+		{name: "local wrapper around an upstream key error", err: types.NewErrorWithStatusCode(upstreamKeyErr, types.ErrorCodeInvalidRequest, http.StatusUnauthorized), source: "upstream", wantDisable: true, wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			assert.Equal(t, tc.source, RelayErrorSource(tc.err))
+			assert.Equal(t, tc.wantDisable, ShouldDisableChannel(tc.err))
+			assert.Equal(t, tc.wantRetry, DecideRelayRetry(c, tc.err, 1).Action == "retry")
+
+			c.Set("auto_ban", true)
+			RecordPolicyFailure(c, 7, tc.err, DecideRelayRetry(c, tc.err, 1))
+			events := RequestPolicy(c).Events()
+			require.Len(t, events, 2)
+			assert.Equal(t, tc.source, events[0].ErrorSource)
+			wantHealth := "unchanged"
+			if tc.wantDisable {
+				wantHealth = "channel_disable_requested"
+			}
+			assert.Equal(t, wantHealth, events[1].Health, "the logged health matches the disable decision")
+		})
+	}
 }

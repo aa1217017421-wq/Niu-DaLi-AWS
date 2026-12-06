@@ -2,7 +2,6 @@ package model
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
@@ -138,7 +137,7 @@ func TransferManagedUserQuota(userID, managerID, managerRole int, mode string, v
 		if reservedAmount != 0 {
 			result, cacheErr := cacheApplyUserQuotaDelta(reservedUserID, reservedAmount)
 			if cacheErr != nil || result != cacheQuotaOK {
-				common.SysError(fmt.Sprintf("failed to restore rolled back managed quota transfer for user %d: result=%d error=%v", reservedUserID, result, cacheErr))
+				common.SysError(common.LogText("failed to restore rolled back managed quota transfer for user %d: result=%d error=%v", reservedUserID, result, cacheErr))
 			}
 		}
 		return nil, err
@@ -150,7 +149,7 @@ func TransferManagedUserQuota(userID, managerID, managerRole int, mode string, v
 			destinationID, amount = managerID, -delta
 		}
 		if err := cacheIncrUserQuota(destinationID, amount); err != nil {
-			common.SysError(fmt.Sprintf("failed to sync managed quota transfer credit for user %d: %v", destinationID, err))
+			common.SysError(common.LogText("failed to sync managed quota transfer credit for user %d: %v", destinationID, err))
 		}
 	}
 	return &adjustment, nil
@@ -213,7 +212,7 @@ func AdjustUserQuota(userID, operatorRole int, mode string, value int) (*UserQuo
 	delta := int64(adjustment.After) - int64(adjustment.Before)
 	if delta != 0 {
 		if err := cacheIncrUserQuota(userID, delta); err != nil {
-			common.SysError(fmt.Sprintf("failed to sync manual quota adjustment for user %d: %s", userID, err))
+			common.SysError(common.LogText("failed to sync manual quota adjustment for user %d: %s", userID, err))
 		}
 	}
 	return &adjustment, nil

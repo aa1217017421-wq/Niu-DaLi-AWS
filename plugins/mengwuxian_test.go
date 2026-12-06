@@ -1,6 +1,7 @@
 package plugins_test
 
 import (
+	"context"
 	"io"
 	"maps"
 	"net/http"
@@ -384,7 +385,7 @@ func TestMengwuxianCredentialsAndArtifacts(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []channel.TaskArtifact{{Key: kind, Type: kind}}, artifacts)
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
-			content, err := adaptor.BuildContentRequest(task, kind, channel.TaskArtifactClientRequest{Method: method})
+			content, err := adaptor.BuildContentRequest(context.Background(), task, kind, channel.TaskArtifactClientRequest{Method: method})
 			require.NoError(t, err)
 			require.NotNil(t, content)
 			assert.Equal(t, "https://cdn.example/result", content.URL)

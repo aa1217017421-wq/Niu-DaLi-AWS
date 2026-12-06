@@ -157,6 +157,7 @@ export type ManageUserAction =
   | 'promote_manager'
   | 'promote_third_level'
   | 'demote'
+  | 'set_viewer'
   | 'enable'
   | 'disable'
   | 'delete'

@@ -4,14 +4,16 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 )
 
 const (
-	logOtherAdminInfoKey = "admin_info"
-	logOtherRootInfoKey  = "root_info"
-	logOtherAuditInfoKey = "audit_info"
+	logOtherAdminInfoKey    = "admin_info"
+	logOtherRootInfoKey     = "root_info"
+	logOtherAuditInfoKey    = "audit_info"
+	logOtherContentPartsKey = "content_parts"
 )
 
 // legacySensitiveLogOtherKeys are historical top-level fields that must never
@@ -23,10 +25,42 @@ var legacySensitiveLogOtherKeys = []string{
 	"reject_reason",
 }
 
+// viewerVisibleLogOtherKeys is the allow-list of usage metadata a read-only
+// site viewer may receive. It is an allow-list on purpose: pricing (ratios,
+// prices, billing expressions), upstream identity (mapped/returned model
+// names, channels) and every future key stay hidden unless added here.
+var viewerVisibleLogOtherKeys = []string{
+	"request_path",
+	"ws",
+	"claude",
+	"is_task",
+	"frt",
+	"reasoning_effort",
+	"input_tokens_total",
+	"text_input",
+	"text_output",
+	"audio",
+	"audio_input",
+	"audio_output",
+	"image",
+	"image_output",
+	"image_count",
+	"cache_tokens",
+	"image_cache_tokens",
+	"cache_creation_tokens",
+	"cache_creation_tokens_5m",
+	"cache_creation_tokens_1h",
+	"web_search",
+	"web_search_call_count",
+	"file_search",
+	"file_search_call_count",
+}
+
 type logOtherVisibility int
 
 const (
 	logOtherVisibilityUser logOtherVisibility = iota
+	logOtherVisibilityViewer
 	logOtherVisibilityAdmin
 	logOtherVisibilityRoot
 )
@@ -72,6 +106,21 @@ func (o *LogOther) MergePublic(values map[string]any) {
 	for key, value := range values {
 		o.SetPublic(key, value)
 	}
+}
+
+// setContent stores structured content under content_parts, which the web
+// console renders in the viewer's language, and returns the English text kept
+// in the content column for exports and API callers.
+func (o *LogOther) setContent(parts []*common.Message) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	o.SetPublic(logOtherContentPartsKey, parts)
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		texts = append(texts, part.Error())
+	}
+	return strings.Join(texts, ", ")
 }
 
 func (o *LogOther) SetAdmin(key string, value any) bool {
@@ -159,7 +208,7 @@ func (o *LogOther) jsonString() string {
 	}
 	data, err := common.Marshal(o.toMap())
 	if err != nil {
-		common.SysError("failed to marshal log other: " + err.Error())
+		common.SysError(common.LogText("failed to marshal log other: %s", err.Error()))
 		return ""
 	}
 	return string(data)
@@ -226,7 +275,15 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 	}
 
 	changed := false
-	if visibility == logOtherVisibilityUser {
+	switch visibility {
+	case logOtherVisibilityViewer:
+		for key := range values {
+			if !slices.Contains(viewerVisibleLogOtherKeys, key) {
+				delete(values, key)
+				changed = true
+			}
+		}
+	case logOtherVisibilityUser:
 		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
 			if _, exists := values[key]; exists {
 				delete(values, key)
@@ -239,7 +296,7 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 				changed = true
 			}
 		}
-	} else {
+	default:
 		changed = normalizeLegacyRejectReason(values)
 		if visibility == logOtherVisibilityAdmin {
 			if _, exists := values[logOtherRootInfoKey]; exists {

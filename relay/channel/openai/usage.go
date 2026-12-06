@@ -5,12 +5,15 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/samber/lo"
 )
 
 func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, responseBody []byte) {
 	if info == nil || usage == nil {
 		return
 	}
+	// A channel model mapping can send K3.1 upstream under an alias.
+	isKimiK31 := dto.IsKimiK31Model(info.UpstreamModelName) || dto.IsKimiK31Model(info.OriginModelName)
 
 	switch info.ChannelType {
 	case constant.ChannelTypeDeepSeek:
@@ -41,6 +44,12 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
 				usage.PromptTokensDetails.CachedTokens = usage.PromptCacheHitTokens
 			}
 		}
+		// Without Msh cache-write headers, Kimi K3.1 Chat reports the TTL
+		// split only in OpenAI-style body fields that Usage does not decode.
+		if isKimiK31 && usage.ClaudeCacheCreation5mTokens == 0 && usage.ClaudeCacheCreation1hTokens == 0 {
+			usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens =
+				extractKimiCacheWriteTTLsFromBody(responseBody, usage.PromptTokensDetails.CacheCreationTokensTotal())
+		}
 	case constant.ChannelTypeOpenAI:
 		if usage.PromptTokensDetails.CachedTokens == 0 {
 			if cachedTokens, ok := extractLlamaCachedTokensFromBody(responseBody); ok {
@@ -48,6 +57,68 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
 			}
 		}
 	}
+
+	// Kimi's native Chat response includes Claude-named cache TTL counters,
+	// but prompt_tokens still includes cache reads and writes. Record the
+	// actual dialect so those counters cannot trigger legacy Claude billing.
+	// Moonshot responses without a TTL split keep their existing provenance.
+	hasCacheTTL := usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0
+	hasCacheUsage := hasCacheTTL || usage.PromptTokensDetails.CachedTokens > 0 ||
+		usage.PromptTokensDetails.CacheCreationTokensTotal() > 0
+	if isKimiK31 &&
+		(info.ChannelType == constant.ChannelTypeSub2API && hasCacheUsage ||
+			info.ChannelType == constant.ChannelTypeMoonshot && hasCacheTTL) &&
+		usage.UsageSemantic == "" && usage.UsageSource == "" && usage.BillingUsage == nil {
+		usage.BillingUsage = dto.NewOpenAIChatBillingUsage(usage)
+	}
+}
+
+// extractKimiCacheWriteTTLsFromBody reads Kimi's cache-write TTL split from
+// usage.prompt_tokens_details.cache_write_tokens_details or, equivalently,
+// usage.cache_creation. Each tier is a subset of the reported cache-write
+// total; any remainder stays a generic write. A missing total, negative or
+// oversized tier, or disagreement between the two shapes returns zeros so
+// the existing aggregate billing applies.
+func extractKimiCacheWriteTTLsFromBody(body []byte, total int) (cache5m, cache1h int) {
+	if len(body) == 0 || total <= 0 {
+		return 0, 0
+	}
+
+	var payload struct {
+		Usage struct {
+			PromptTokensDetails struct {
+				CacheWriteTokensDetails *struct {
+					TTL5m *int `json:"ttl_5m_tokens"`
+					TTL1h *int `json:"ttl_1h_tokens"`
+				} `json:"cache_write_tokens_details"`
+			} `json:"prompt_tokens_details"`
+			CacheCreation *struct {
+				Ephemeral5m *int `json:"ephemeral_5m_input_tokens"`
+				Ephemeral1h *int `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
+		} `json:"usage"`
+	}
+	if err := common.Unmarshal(body, &payload); err != nil {
+		return 0, 0
+	}
+
+	type ttlSplit struct{ cache5m, cache1h int }
+	var splits []ttlSplit
+	if details := payload.Usage.PromptTokensDetails.CacheWriteTokensDetails; details != nil && (details.TTL5m != nil || details.TTL1h != nil) {
+		splits = append(splits, ttlSplit{lo.FromPtr(details.TTL5m), lo.FromPtr(details.TTL1h)})
+	}
+	if creation := payload.Usage.CacheCreation; creation != nil && (creation.Ephemeral5m != nil || creation.Ephemeral1h != nil) {
+		splits = append(splits, ttlSplit{lo.FromPtr(creation.Ephemeral5m), lo.FromPtr(creation.Ephemeral1h)})
+	}
+	if len(splits) == 0 || len(splits) == 2 && splits[0] != splits[1] {
+		return 0, 0
+	}
+	split := splits[0]
+	// Compare without adding the tiers, so huge values cannot overflow.
+	if split.cache5m < 0 || split.cache1h < 0 || split.cache5m > total || split.cache1h > total-split.cache5m {
+		return 0, 0
+	}
+	return split.cache5m, split.cache1h
 }
 
 func extractCachedTokensFromBody(body []byte) (int, bool) {

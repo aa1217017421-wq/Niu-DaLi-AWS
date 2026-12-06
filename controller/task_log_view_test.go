@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -8,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -176,4 +179,75 @@ func TestTaskLogDTOUsesCurrentPluginDisplayNameForHistoricalTasks(t *testing.T) 
 	unknown := tasksToDto([]*model.Task{{Platform: "unavailable-plugin"}}, false, common.RoleCommonUser)[0]
 	assert.Empty(t, unknown.PlatformName)
 	assert.Equal(t, "unavailable-plugin", unknown.Platform)
+}
+
+// TestGetAllLogsViewerSeesOnlyRedactedUsage protects the read-only viewer
+// route contract: channel and upstream filters are ignored, non-usage log
+// types are never listed, and returned rows carry no upstream details.
+func TestGetAllLogsViewerSeesOnlyRedactedUsage(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}))
+	previousMemoryCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCache })
+	require.NoError(t, db.Create(&model.Channel{Id: 7, Name: "secret-channel-7", Key: "k7"}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 9, Name: "secret-channel-9", Key: "k9"}).Error)
+	for _, entry := range []model.Log{
+		{Type: model.LogTypeConsume, Username: "alice", ChannelId: 7, UpstreamRequestId: "up-1", Content: "模型倍率 2.00", Quota: 10, CreatedAt: 100, Other: `{"model_ratio":2,"cache_tokens":3}`},
+		{Type: model.LogTypeConsume, Username: "bob", ChannelId: 9, UpstreamRequestId: "up-2", Content: "模型倍率 3.00", Quota: 20, CreatedAt: 101, Other: `{"group_ratio":1.5}`},
+		{Type: model.LogTypeError, Username: "alice", ChannelId: 7, Content: "upstream https://secret.example failed", CreatedAt: 102},
+		{Type: model.LogTypeManage, Username: "alice", Content: "admin changed quota", CreatedAt: 103},
+	} {
+		require.NoError(t, model.LOG_DB.Create(&entry).Error)
+	}
+
+	request := func(role int, query string) (total int, items []map[string]any) {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/log/?"+query, nil)
+		c.Set("role", role)
+		GetAllLogs(c)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var body struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Total int              `json:"total"`
+				Items []map[string]any `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+		require.True(t, body.Success, recorder.Body.String())
+		return body.Data.Total, body.Data.Items
+	}
+
+	t.Run("viewer ignores channel filter and sees only consume rows", func(t *testing.T) {
+		total, items := request(common.RoleViewerUser, "channel=7&upstream_request_id=up-1")
+		assert.Equal(t, 2, total)
+		require.Len(t, items, 2)
+		for _, item := range items {
+			assert.EqualValues(t, model.LogTypeConsume, item["type"])
+			assert.EqualValues(t, 0, item["channel"])
+			assert.Empty(t, item["channel_name"])
+			assert.Empty(t, item["content"])
+			assert.NotContains(t, item, "upstream_request_id")
+			assert.NotContains(t, item["other"], "ratio")
+		}
+	})
+
+	t.Run("viewer cannot list non-usage log types", func(t *testing.T) {
+		for _, logType := range []string{"3", "5"} {
+			total, items := request(common.RoleViewerUser, "type="+logType)
+			assert.Zero(t, total, "type %s", logType)
+			assert.Empty(t, items, "type %s", logType)
+		}
+	})
+
+	t.Run("admin keeps channel filter and details", func(t *testing.T) {
+		total, items := request(common.RoleAdminUser, "channel=7")
+		assert.Equal(t, 2, total)
+		require.NotEmpty(t, items)
+		assert.EqualValues(t, 7, items[0]["channel"])
+		assert.Equal(t, "secret-channel-7", items[0]["channel_name"])
+	})
 }

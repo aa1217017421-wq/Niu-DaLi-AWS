@@ -54,6 +54,7 @@ const ACTION_MESSAGES: Record<ManageUserAction, string> = {
   promote_manager: 'User promoted to user manager successfully',
   promote_third_level: 'User promoted to third-level user successfully',
   demote: 'User demoted to regular user successfully',
+  set_viewer: 'User set as read-only admin successfully',
   delete: 'User deleted successfully',
   add_quota: 'Quota adjusted successfully',
 }

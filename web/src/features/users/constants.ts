@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Shield, User, Users } from 'lucide-react'
+import { Eye, Shield, User, Users } from 'lucide-react'
 
 import type { User as UserType } from './types'
 
@@ -70,6 +70,8 @@ export const USER_ROLE = {
   USER: 1,
   USER_MANAGER: 5,
   THIRD_LEVEL_USER: 6,
+  // Must match ROLE.VIEWER in @/lib/roles and common.RoleViewerUser.
+  VIEWER: 7,
   ADMIN: 10,
   ROOT: 100,
 } as const
@@ -89,6 +91,11 @@ export const USER_ROLES = {
     labelKey: 'User',
     value: USER_ROLE.USER,
     icon: User,
+  },
+  [USER_ROLE.VIEWER]: {
+    labelKey: 'Read-only Admin',
+    value: USER_ROLE.VIEWER,
+    icon: Eye,
   },
   [USER_ROLE.ADMIN]: {
     labelKey: 'Admin',
@@ -113,6 +120,11 @@ export const getUserRoleOptions = (t: (key: string) => string) => [
     label: t('Third-level User'),
     value: String(USER_ROLE.THIRD_LEVEL_USER),
     icon: Users,
+  },
+  {
+    label: t('Read-only Admin'),
+    value: String(USER_ROLE.VIEWER),
+    icon: Eye,
   },
   { label: t('Admin'), value: String(USER_ROLE.ADMIN), icon: Users },
   { label: t('Root'), value: String(USER_ROLE.ROOT), icon: Shield },

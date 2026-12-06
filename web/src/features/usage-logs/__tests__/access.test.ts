@@ -27,8 +27,13 @@ import { resolveLogsViewAccess } from '../components/usage-logs-provider'
 describe('usage log access tier', () => {
   test('keeps users and elevated self views on the self tier', () => {
     assert.equal(resolveLogsViewAccess(ROLE.USER, 'all'), 'self')
+    assert.equal(resolveLogsViewAccess(ROLE.VIEWER, 'self'), 'self')
     assert.equal(resolveLogsViewAccess(ROLE.ADMIN, 'self'), 'self')
     assert.equal(resolveLogsViewAccess(ROLE.SUPER_ADMIN, 'self'), 'self')
+  })
+
+  test('gives read-only admins a site tier separate from admin', () => {
+    assert.equal(resolveLogsViewAccess(ROLE.VIEWER, 'all'), 'viewer')
   })
 
   test('distinguishes admin and root while viewing all logs', () => {

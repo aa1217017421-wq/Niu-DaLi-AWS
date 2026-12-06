@@ -24,11 +24,12 @@ import {
   PowerOff,
   ArrowUp,
   ArrowDown,
+  Eye,
+  EyeOff,
   KeyRound,
   ShieldAlert,
   Link2,
   CreditCard,
-  Eye,
   Mail,
 } from 'lucide-react'
 import { useState } from 'react'
@@ -48,13 +49,11 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import {
-  SecureVerificationDialog,
-  useSecureVerification,
-} from '@/features/auth/secure-verification'
+import type { AdminUserManageAction } from '@/features/auth/secure-verification'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
 import { ROLE } from '@/lib/roles'
+import { AuthOperationError } from '@/lib/secure-verification'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -71,9 +70,19 @@ import {
 } from '../constants'
 import { getUserActionMessage } from '../lib'
 import { canManageUser, canViewUser } from '../lib/user-actions'
-import type { User, ManageUserAction } from '../types'
+import type { User } from '../types'
 import { UserBindingDialog } from './dialogs/user-binding-dialog'
 import { useUsers } from './users-provider'
+
+const MANAGE_ACTION_TITLES: Record<AdminUserManageAction, string> = {
+  disable: 'Verify to disable user',
+  enable: 'Verify to enable user',
+  promote: 'Verify to promote user',
+  promote_manager: 'Verify to promote user',
+  promote_third_level: 'Verify to promote user',
+  demote: 'Verify to demote user',
+  set_viewer: 'Verify to set user as read-only admin',
+}
 
 interface DataTableRowActionsProps {
   row: Row<User>
@@ -82,14 +91,22 @@ interface DataTableRowActionsProps {
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const user = row.original
-  const viewer = useAuthStore((s) => s.auth.user)
-  const hasAdminAccess = (viewer?.role ?? 0) >= ROLE.ADMIN
-  const { setOpen, setCurrentRow, triggerRefresh } = useUsers()
+  const operator = useAuthStore((s) => s.auth.user)
+  const hasAdminAccess = (operator?.role ?? 0) >= ROLE.ADMIN
+  // Promoting to admin and granting or revoking the read-only admin role are
+  // root-only on the server.
+  const operatorIsRoot = operator?.role === ROLE.SUPER_ADMIN
+  const {
+    setOpen,
+    setCurrentRow,
+    triggerRefresh,
+    requestVerification,
+    verificationActive,
+  } = useUsers()
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
   const [subscriptionsDialogOpen, setSubscriptionsDialogOpen] = useState(false)
-  const verification = useSecureVerification()
 
   const handleEdit = () => {
     setCurrentRow(user)
@@ -101,9 +118,19 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     setOpen('delete')
   }
 
-  const handleManage = async (action: Exclude<ManageUserAction, 'delete'>) => {
+  const handleManage = async (action: AdminUserManageAction) => {
     try {
-      const result = await manageUser(user.id, action)
+      const proof = await requestVerification({
+        scope: 'admin.user.manage',
+        context: { user_id: user.id, action },
+        title: t(MANAGE_ACTION_TITLES[action]),
+        description: t(
+          'Confirm your identity before changing the account {{username}}.',
+          { username: user.username }
+        ),
+      })
+      if (!proof) return
+      const result = await manageUser(user.id, action, proof.proof_token)
       if (result.success) {
         toast.success(t(getUserActionMessage(action)))
         triggerRefresh()
@@ -111,13 +138,26 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         handleServerError(result, t('Failed to {{action}} user', { action }))
       }
     } catch (error) {
-      handleServerError(error, t(ERROR_MESSAGES.UNEXPECTED))
+      handleServerError(
+        AuthOperationError.from(error),
+        t(ERROR_MESSAGES.UNEXPECTED)
+      )
     }
   }
 
   const handleResetPasskey = async () => {
     try {
-      const result = await resetUserPasskey(user.id)
+      const proof = await requestVerification({
+        scope: 'admin.user.passkey.reset',
+        context: { user_id: user.id },
+        title: t('Verify to reset Passkey'),
+        description: t(
+          'Confirm your identity before changing the account {{username}}.',
+          { username: user.username }
+        ),
+      })
+      if (!proof) return
+      const result = await resetUserPasskey(user.id, proof.proof_token)
       if (result.success) {
         toast.success(t('Passkey reset successfully'))
         triggerRefresh()
@@ -125,7 +165,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         handleServerError(result, t('Failed to reset Passkey'))
       }
     } catch (error) {
-      handleServerError(error, t(ERROR_MESSAGES.UNEXPECTED))
+      handleServerError(
+        AuthOperationError.from(error),
+        t(ERROR_MESSAGES.UNEXPECTED)
+      )
     } finally {
       setResetPasskeyOpen(false)
     }
@@ -133,7 +176,17 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const handleResetTwoFA = async () => {
     try {
-      const result = await resetUserTwoFA(user.id)
+      const proof = await requestVerification({
+        scope: 'admin.user.2fa.disable',
+        context: { user_id: user.id },
+        title: t('Verify to reset 2FA'),
+        description: t(
+          'Confirm your identity before changing the account {{username}}.',
+          { username: user.username }
+        ),
+      })
+      if (!proof) return
+      const result = await resetUserTwoFA(user.id, proof.proof_token)
       if (result.success) {
         toast.success(t('Two-factor authentication reset'))
         triggerRefresh()
@@ -141,7 +194,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         handleServerError(result, t('Failed to reset 2FA'))
       }
     } catch (error) {
-      handleServerError(error, t(ERROR_MESSAGES.UNEXPECTED))
+      handleServerError(
+        AuthOperationError.from(error),
+        t(ERROR_MESSAGES.UNEXPECTED)
+      )
     } finally {
       setResetTwoFAOpen(false)
     }
@@ -149,7 +205,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const handleSendPasswordResetEmail = async () => {
     try {
-      const proof = await verification.requestVerification({
+      const proof = await requestVerification({
         scope: 'user.password.reset',
         context: { target_user_id: user.id },
       })
@@ -165,19 +221,25 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         handleServerError(result, t('Failed to send reset email'))
       }
     } catch (error) {
-      handleServerError(error, t('Failed to send reset email'))
+      handleServerError(
+        AuthOperationError.from(error),
+        t('Failed to send reset email')
+      )
     }
   }
 
   const isDisabled = user.status === USER_STATUS.DISABLED
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
-  const canEditUser = canManageUser(viewer, user)
-  const canViewUserDetails = canViewUser(viewer, user)
+  const isViewer = user.role === USER_ROLE.VIEWER
+  const isCommonUser = user.role === USER_ROLE.USER
+  const canEditUser = canManageUser(operator, user)
+  const canViewUserDetails = canViewUser(operator, user)
   const canPromoteToUserManager =
-    user.role === USER_ROLE.USER &&
-    (hasAdminAccess || viewer?.role === ROLE.THIRD_LEVEL_USER)
-  const canPromoteToThirdLevel = user.role === USER_ROLE.USER && hasAdminAccess
+    isCommonUser && (hasAdminAccess || operator?.role === ROLE.THIRD_LEVEL_USER)
+  const canPromoteToThirdLevel = isCommonUser && hasAdminAccess
+  // The read-only admin role is revoked through its own root-only entry.
+  const canDemote = user.role > USER_ROLE.USER && !isRoot && !isViewer
 
   if (isUserDeleted(user) || !canViewUserDetails) {
     return null
@@ -249,7 +311,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {hasAdminAccess && (
             <>
-              {user.role > USER_ROLE.USER && !isRoot && (
+              {canDemote && (
                 <DropdownMenuItem onClick={() => handleManage('demote')}>
                   {t('Demote')}
                   <DropdownMenuShortcut>
@@ -258,11 +320,29 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
                 </DropdownMenuItem>
               )}
 
-              {!isAdmin && viewer?.role === ROLE.SUPER_ADMIN && (
+              {operatorIsRoot && isViewer && (
+                <DropdownMenuItem onClick={() => handleManage('demote')}>
+                  {t('Revoke Read-only Admin')}
+                  <DropdownMenuShortcut>
+                    <EyeOff size={16} />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              )}
+
+              {!isAdmin && operatorIsRoot && (
                 <DropdownMenuItem onClick={() => handleManage('promote')}>
                   {t('Promote')}
                   <DropdownMenuShortcut>
                     <ArrowUp size={16} />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              )}
+
+              {operatorIsRoot && isCommonUser && (
+                <DropdownMenuItem onClick={() => handleManage('set_viewer')}>
+                  {t('Set as Read-only Admin')}
+                  <DropdownMenuShortcut>
+                    <Eye size={16} />
                   </DropdownMenuShortcut>
                 </DropdownMenuItem>
               )}
@@ -351,7 +431,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
       )}
 
       <ConfirmDialog
-        open={resetPasskeyOpen}
+        open={resetPasskeyOpen && !verificationActive}
         onOpenChange={setResetPasskeyOpen}
         title={t('Reset Passkey')}
         desc={t(
@@ -363,7 +443,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
       />
 
       <ConfirmDialog
-        open={resetTwoFAOpen}
+        open={resetTwoFAOpen && !verificationActive}
         onOpenChange={setResetTwoFAOpen}
         title={t('Reset Two-Factor Authentication')}
         desc={t(
@@ -391,7 +471,6 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           />
         </>
       )}
-      <SecureVerificationDialog {...verification.dialogProps} />
     </div>
   )
 }

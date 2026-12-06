@@ -59,7 +59,8 @@ describe('Error page layout', () => {
     ['401', UnauthorisedError],
     ['403', ForbiddenError],
     ['404', NotFoundError],
-    ['500', () => <GeneralError />],
+    // The status heading shows only an HTTP status the error actually carries.
+    ['500', () => <GeneralError error={{ response: { status: 500 } }} />],
     ['503', MaintenanceError],
   ] as const)(
     'keeps the %s page readable within a narrow viewport and allows its actions to wrap',

@@ -2,12 +2,173 @@ package common
 
 import (
 	"bytes"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+var (
+	upstreamURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>]+`)
+	upstreamIPPattern  = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	// Only hostnames ending in a common top-level domain count, so dotted
+	// parameter paths such as messages.content stay readable.
+	upstreamHostPattern = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|cn|net|org|io|ai|dev|app|cloud|co|me|info|top|xyz|tech|site|vip|cc|tv|hk|tw|jp|sg|us|uk|de|ru|online|shop|ink|work|pro|ltd|link|run|so|sh|im|fun|asia|biz)(?::\d{1,5})?\b`)
+
+	// Second-level labels of public suffixes such as com.cn or co.uk.
+	secondLevelSuffixes = []string{"com", "net", "org", "gov", "edu", "co", "ac"}
+)
+
+// UpstreamErrorPrivacy decides what of an upstream error a client may see under
+// error pass-through. Only what leads a client to the upstream stays private:
+// its addresses and its name. Everything else, including the upstream's own
+// key and balance errors and the client's own parameters, is returned as the
+// upstream wrote it.
+type UpstreamErrorPrivacy struct {
+	// Hosts are upstream hosts, masked wherever they appear, together with the
+	// name each one goes by.
+	Hosts []string
+	// RequestBody returns what the client sent. An address found there is the
+	// client's own and stays readable. It is called only when an error contains
+	// an address.
+	RequestBody func() []byte
+
+	body       []byte
+	bodyLoaded bool
+}
+
+// NewUpstreamErrorPrivacy describes the upstream of the request in c: its
+// channel host and the client's request body.
+func NewUpstreamErrorPrivacy(c *gin.Context) *UpstreamErrorPrivacy {
+	privacy := &UpstreamErrorPrivacy{
+		RequestBody: func() []byte {
+			storage, err := GetBodyStorage(c)
+			if err != nil {
+				return nil
+			}
+			body, err := storage.Bytes()
+			if err != nil {
+				return nil
+			}
+			return body
+		},
+	}
+	if baseURL, err := url.Parse(GetContextKeyString(c, constant.ContextKeyChannelBaseUrl)); err == nil && baseURL.Hostname() != "" {
+		privacy.Hosts = []string{baseURL.Hostname()}
+	}
+	return privacy
+}
+
+// upstreamName returns the name an upstream goes by: the label of its host in
+// front of the public suffix, such as "relayhub" for api.relayhub.net. Upstream
+// errors often name themselves ("a server-verified RelayHub file"), and the name
+// leads a client to the upstream as surely as its address. The hosts new-api
+// presets for channel types are official providers and have no secret name.
+// Labels shorter than five letters are left alone: they read like ordinary
+// words ("chat", "data") and masking them would garble the message.
+func upstreamName(host string) string {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || net.ParseIP(host) != nil || isPresetUpstreamHost(host) {
+		return ""
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return ""
+	}
+	labels = labels[:len(labels)-1]
+	if len(labels) >= 2 && slices.Contains(secondLevelSuffixes, labels[len(labels)-1]) {
+		labels = labels[:len(labels)-1]
+	}
+	name := labels[len(labels)-1]
+	if len(name) < 5 {
+		return ""
+	}
+	return name
+}
+
+// MaskAddresses masks the upstream's hosts, every URL, IP address or hostname
+// in message that the client did not send itself, and the upstream's names in
+// any letter case.
+func (p *UpstreamErrorPrivacy) MaskAddresses(message string) string {
+	for _, host := range p.Hosts {
+		if host != "" {
+			message = strings.ReplaceAll(message, host, "***")
+		}
+	}
+	for _, pattern := range []*regexp.Regexp{upstreamURLPattern, upstreamIPPattern, upstreamHostPattern} {
+		message = pattern.ReplaceAllStringFunc(message, func(address string) string {
+			if p.sentByClient(address) {
+				return address
+			}
+			if scheme, _, ok := strings.Cut(address, "://"); ok {
+				return scheme + "://***"
+			}
+			return "***"
+		})
+	}
+	// Names go last, so that an address carrying a name is masked whole above.
+	for _, host := range p.Hosts {
+		if name := upstreamName(host); name != "" {
+			message = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).ReplaceAllString(message, "***")
+		}
+	}
+	return message
+}
+
+func (p *UpstreamErrorPrivacy) sentByClient(address string) bool {
+	if !p.bodyLoaded {
+		p.bodyLoaded = true
+		if p.RequestBody != nil {
+			p.body = p.RequestBody()
+		}
+	}
+	// JSON encoders may escape the slashes of a URL the client sent.
+	return len(p.body) > 0 && (bytes.Contains(p.body, []byte(address)) || bytes.Contains(p.body, []byte(strings.ReplaceAll(address, "/", `\/`))))
+}
+
+// filterJSON masks the upstream's addresses and names in the error envelopes
+// of an upstream JSON document: an "error" object or string, and the flat
+// "message" of Responses error events.
+func (p *UpstreamErrorPrivacy) filterJSON(data []byte) []byte {
+	for _, prefix := range []string{"", "response."} {
+		upstreamError := gjson.GetBytes(data, prefix+"error")
+		path := prefix + "error.message"
+		switch {
+		case upstreamError.Type == gjson.String:
+			path = prefix + "error"
+		case upstreamError.IsObject():
+		case strings.Contains(gjson.GetBytes(data, prefix+"type").String(), "error"):
+			path = prefix + "message"
+		default:
+			continue
+		}
+		message := gjson.GetBytes(data, path)
+		if message.Type != gjson.String {
+			continue
+		}
+		public := p.MaskAddresses(message.String())
+		if public == message.String() {
+			continue
+		}
+		if clean, err := sjson.SetBytes(data, path, public); err == nil {
+			data = clean
+		}
+	}
+	return data
+}
+
+// PassthroughErrorText is the client copy of a non-JSON upstream error body.
+func (p *UpstreamErrorPrivacy) PassthroughErrorText(body []byte) []byte {
+	return []byte(p.MaskAddresses(string(body)))
+}
 
 // RelayErrorPassthroughHeader overrides RelayErrorPassthrough for one request.
 // "true" forwards upstream errors verbatim, "false" restores the privacy
@@ -67,11 +228,16 @@ func PublicRelayJSON(data []byte, requestID string, redactErrors bool) []byte {
 }
 
 // PassthroughRelayJSON is PublicRelayJSON for relay error pass-through. It
-// strips gateway provenance (channel names, upstream URLs, cost fields) but
-// leaves upstream error codes and messages byte-for-byte intact, so a client
-// can act on the upstream's own diagnosis.
-func PassthroughRelayJSON(data []byte) []byte {
-	return publicRelayJSON(data, "", false, false)
+// strips gateway provenance (channel names, upstream URLs, cost fields) and
+// keeps upstream error codes and messages, so a client can act on the
+// upstream's own diagnosis. privacy, when set, masks upstream addresses and
+// names in the messages.
+func PassthroughRelayJSON(data []byte, privacy *UpstreamErrorPrivacy) []byte {
+	data = publicRelayJSON(data, "", false, false)
+	if privacy == nil || !gjson.ValidBytes(data) {
+		return data
+	}
+	return privacy.filterJSON(data)
 }
 
 func publicRelayJSON(data []byte, requestID string, redactErrors, redactFailureFields bool) []byte {
@@ -194,8 +360,8 @@ func publicRelayJSON(data []byte, requestID string, redactErrors, redactFailureF
 //
 // redactErrors selects the error policy for the payload: true replaces upstream
 // failure text with the privacy template, false (relay error pass-through)
-// removes gateway provenance only and keeps the upstream error as written.
-func PublicRelaySSE(frame []byte, requestID string, redactErrors bool) []byte {
+// removes gateway provenance and applies privacy, when set, to error messages.
+func PublicRelaySSE(frame []byte, requestID string, redactErrors bool, privacy *UpstreamErrorPrivacy) []byte {
 	newline := []byte("\n")
 	if bytes.Contains(frame, []byte("\r\n")) {
 		newline = []byte("\r\n")
@@ -232,6 +398,9 @@ func PublicRelaySSE(frame []byte, requestID string, redactErrors bool) []byte {
 		}
 	}
 	clean := publicRelayJSON(input, requestID, redactErrors, redactErrors)
+	if !redactErrors && privacy != nil && bytes.Contains(clean, []byte("error")) && gjson.ValidBytes(clean) {
+		clean = privacy.filterJSON(clean)
+	}
 	if bytes.Equal(clean, payload) {
 		return frame
 	}
@@ -254,11 +423,24 @@ func PublicRelaySSE(frame []byte, requestID string, redactErrors bool) []byte {
 	return out.Bytes()
 }
 
+const (
+	KimiCacheWriteTokens5mHeader = "Msh-Usage-Cache-Write-Tokens-5m"
+	KimiCacheWriteTokens1hHeader = "Msh-Usage-Cache-Write-Tokens-1h"
+)
+
 // RelayProtocolHeader is an allowlist, so new infrastructure fingerprint headers
 // cannot accidentally become public. Gateway-owned CORS/security/request headers
 // are applied separately; an upstream must not overwrite them.
-func RelayProtocolHeader(name string) bool {
+func RelayProtocolHeader(name string, values []string) bool {
 	switch http.CanonicalHeaderKey(name) {
+	case KimiCacheWriteTokens5mHeader, KimiCacheWriteTokens1hHeader:
+		if len(values) != 1 {
+			return false
+		}
+		// A token count is public usage data. Reject duplicate values and anything
+		// other than a canonical nonnegative int32 count.
+		count, err := strconv.ParseUint(values[0], 10, 31)
+		return err == nil && strconv.FormatUint(count, 10) == values[0]
 	case "Content-Type", "Content-Disposition", "Content-Encoding", "Cache-Control", "Expires", "Last-Modified", "Etag", "Retry-After", "Content-Range", "Accept-Ranges", "X-Content-Type-Options", "Referrer-Policy", "X-Accel-Buffering", "X-Reasoning-Included", "X-Codex-Turn-State":
 		return true
 	}

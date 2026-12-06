@@ -1,6 +1,7 @@
 package middleware_test
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,11 +10,17 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/relay/channel/minimax"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/sub2api"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -21,7 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func privacyRouter(handler gin.HandlerFunc) *gin.Engine {
+func privacyRouter(handler gin.HandlerFunc, middlewares ...gin.HandlerFunc) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) {
@@ -29,6 +36,7 @@ func privacyRouter(handler gin.HandlerFunc) *gin.Engine {
 		c.Header(common.RequestIdKey, "local-request")
 		c.Header("Access-Control-Allow-Origin", "https://customer.example")
 	})
+	engine.Use(middlewares...)
 	engine.POST("/test", middleware.RouteTag("relay"), handler)
 	return engine
 }
@@ -249,6 +257,440 @@ func TestRelayPrivacyAcrossProtocols(t *testing.T) {
 	}
 }
 
+func TestKimiCacheUsageThroughRelayPrivacy(t *testing.T) {
+	service.InitHttpClient()
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 10
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+
+	for _, tc := range []struct {
+		name      string
+		model     string
+		ttl       string
+		cache5m   string
+		cache1h   string
+		stream    bool
+		malformed bool
+	}{
+		{name: "5m JSON", model: "kimi-k3.1-pro-highspeed", ttl: "5m", cache5m: "2048", cache1h: "0"},
+		{name: "5m SSE", model: "kimi-k3.1-pro", ttl: "5m", cache5m: "2048", cache1h: "0", stream: true},
+		{name: "1h JSON", model: "kimi-k3.1-pro-highspeed", ttl: "1h", cache5m: "0", cache1h: "2048"},
+		{name: "1h SSE", model: "kimi-k3.1-pro", ttl: "1h", cache5m: "0", cache1h: "2048", stream: true},
+		{name: "invalid values JSON", model: "kimi-k3.1-pro-highspeed", ttl: "1h", cache5m: "0", cache1h: "2048", malformed: true},
+		{name: "invalid values SSE", model: "kimi-k3.1-pro", ttl: "1h", cache5m: "0", cache1h: "2048", stream: true, malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheOptions := fmt.Sprintf(`{"mode":"implicit","ttl":%q}`, tc.ttl)
+			usage := fmt.Sprintf(`"usage":{"prompt_tokens":2300,"completion_tokens":1,"total_tokens":2301,"cache_creation":{"ephemeral_5m_input_tokens":%s,"ephemeral_1h_input_tokens":%s}}`, tc.cache5m, tc.cache1h)
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+				var request struct {
+					CacheOptions common.RawMessage `json:"prompt_cache_options"`
+				}
+				if assert.NoError(t, common.DecodeJson(r.Body, &request)) {
+					assert.JSONEq(t, cacheOptions, string(request.CacheOptions))
+				}
+
+				w.Header().Set("Server", "private-provider")
+				w.Header().Set("Via", "private-proxy")
+				w.Header().Set("X-Request-Id", "private-request")
+				w.Header().Set("X-Client-Request-Id", "private-client-request")
+				w.Header().Set("Set-Cookie", "private-cookie")
+				w.Header().Set("Msh-Usage-Account", "private-account")
+				w.Header().Set("Access-Control-Expose-Headers", "Msh-Usage-Account")
+				w.Header().Set(common.KimiCacheWriteTokens5mHeader, tc.cache5m)
+				w.Header().Set(common.KimiCacheWriteTokens1hHeader, tc.cache1h)
+				if tc.malformed {
+					w.Header().Set(common.KimiCacheWriteTokens5mHeader, "https://private.invalid")
+					w.Header().Add(common.KimiCacheWriteTokens1hHeader, "2049")
+				}
+
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: {\"id\":\"completion-id\",\"model\":%q,\"provider\":\"private-provider\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"completion-id\",\"model\":%q,\"choices\":[],%s}\n\ndata: [DONE]\n\n", tc.model, tc.model, usage)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"completion-id","model":%q,"provider":"private-provider","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],%s}`, tc.model, usage)
+			}))
+			t.Cleanup(upstream.Close)
+
+			engine := privacyRouter(func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				const mode = relayconstant.RelayModeChatCompletions
+				req, err := helper.GetAndValidateTextRequest(c, mode)
+				require.NoError(t, err)
+				info := &relaycommon.RelayInfo{
+					ChannelMeta: &relaycommon.ChannelMeta{
+						ChannelType:       constant.ChannelTypeSub2API,
+						ChannelBaseUrl:    upstream.URL,
+						UpstreamModelName: req.Model,
+					},
+					OriginModelName:    req.Model,
+					RequestURLPath:     "/v1/chat/completions",
+					RelayFormat:        types.RelayFormatOpenAI,
+					RelayMode:          mode,
+					IsStream:           tc.stream,
+					ShouldIncludeUsage: true,
+				}
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+				adaptor := &sub2api.Adaptor{}
+				adaptor.Init(info)
+				converted, err := adaptor.ConvertOpenAIRequest(c, info, req)
+				require.NoError(t, err)
+				body, err := common.Marshal(converted)
+				require.NoError(t, err)
+				resp, err := adaptor.DoRequest(c, info, bytes.NewReader(body))
+				require.NoError(t, err)
+				_, relayErr := adaptor.DoResponse(c, resp.(*http.Response), info)
+				require.Nil(t, relayErr)
+			}, middleware.CORS())
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(fmt.Sprintf(
+				`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"OK"}],"prompt_cache_options":%s}`, tc.model, tc.stream, cacheOptions,
+			)))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Origin", "https://customer.example")
+			engine.ServeHTTP(recorder, request)
+
+			result := recorder.Result()
+			defer result.Body.Close()
+			require.Equal(t, http.StatusOK, result.StatusCode)
+			assert.Equal(t, "*", result.Header.Get("Access-Control-Allow-Origin"))
+			assert.ElementsMatch(t, []string{common.KimiCacheWriteTokens5mHeader, common.KimiCacheWriteTokens1hHeader}, strings.Split(result.Header.Get("Access-Control-Expose-Headers"), ","))
+			if tc.malformed {
+				assert.Empty(t, result.Header.Values(common.KimiCacheWriteTokens5mHeader))
+				assert.Empty(t, result.Header.Values(common.KimiCacheWriteTokens1hHeader))
+			} else {
+				assert.Equal(t, []string{tc.cache5m}, result.Header.Values(common.KimiCacheWriteTokens5mHeader))
+				assert.Equal(t, []string{tc.cache1h}, result.Header.Values(common.KimiCacheWriteTokens1hHeader))
+			}
+			for _, header := range []string{"Server", "Via", "X-Request-Id", "X-Client-Request-Id", "Set-Cookie", "Msh-Usage-Account"} {
+				assert.Empty(t, result.Header.Values(header), header)
+			}
+			assert.Equal(t, "local-request", result.Header.Get(common.RequestIdKey))
+			assert.NotContains(t, recorder.Body.String(), "private-provider")
+			assert.Contains(t, recorder.Body.String(), `"ephemeral_5m_input_tokens":`+tc.cache5m)
+			assert.Contains(t, recorder.Body.String(), `"ephemeral_1h_input_tokens":`+tc.cache1h)
+			if tc.stream {
+				assert.Contains(t, recorder.Body.String(), "data: [DONE]")
+			}
+		})
+	}
+}
+
+// TestRelayErrorPassthroughHidesOnlyUpstreamAddress pins what error
+// pass-through still hides, for every model: what leads a client to the
+// upstream, its addresses and its name. Official providers' names stay
+// readable. The upstream's own key and balance errors, the client's
+// parameters including URLs it sent, and every other diagnostic reach the
+// client with the upstream's status.
+func TestRelayErrorPassthroughHidesOnlyUpstreamAddress(t *testing.T) {
+	withErrorPassthrough(t)
+	const clientImage = "https://cdn.customer-site.com/cat.png"
+	const requestBody = `{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https:\/\/cdn.customer-site.com\/cat.png"}}]}]}`
+	const diagnostic = `{"error":{"type":"invalid_request_error","code":"invalid_request","param":"messages.content","message":"messages.content: cannot fetch https://cdn.customer-site.com/cat.png via https://ee.upstream-host.cn/v1/fetch (10.0.3.7:8080, gateway gw.upstream-host.cn)"}}`
+	const named = `{"error":{"type":"invalid_request_error","message":"Video requires a server-verified Upstream-Host file reference"}}`
+	const official = `{"error":{"type":"invalid_request_error","message":"not a valid moonshot flavored json schema"}}`
+	const balance = `{"error":{"type":"new_api_error","code":"insufficient_user_quota","message":"用户额度不足, 剩余额度: ¥-0.003830 (request id: upstream-ref)"}}`
+	const rejectedKey = `{"error":{"message":"Invalid API key.","type":"authentication_error","code":"invalid_api_key"}}`
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		baseURL    string
+		stream     bool
+		text       bool
+		wantStatus int
+		want       []string
+		hidden     []string
+	}{
+		{
+			name: "diagnostic keeps client parameters", status: http.StatusBadRequest, body: diagnostic, wantStatus: http.StatusBadRequest,
+			want:   []string{"messages.content: cannot fetch " + clientImage, `"param":"messages.content"`, `"code":"invalid_request"`, "invalid_request_error"},
+			hidden: []string{"upstream-host", "10.0.3.7"},
+		},
+		{
+			name: "diagnostic in a stream", stream: true, body: diagnostic, wantStatus: http.StatusOK,
+			want:   []string{"event: error", "cannot fetch " + clientImage},
+			hidden: []string{"upstream-host", "10.0.3.7"},
+		},
+		{
+			name: "upstream name", status: http.StatusBadRequest, body: named, wantStatus: http.StatusBadRequest,
+			want:   []string{"Video requires a server-verified *** file reference"},
+			hidden: []string{"Upstream-Host"},
+		},
+		{
+			name: "official provider name", status: http.StatusBadRequest, baseURL: "https://api.moonshot.cn", body: official, wantStatus: http.StatusBadRequest,
+			want: []string{"not a valid moonshot flavored json schema"},
+		},
+		{
+			name: "upstream balance error", status: http.StatusForbidden, body: balance, wantStatus: http.StatusForbidden,
+			want: []string{"用户额度不足, 剩余额度: ¥-0.003830 (request id: upstream-ref)", `"code":"insufficient_user_quota"`},
+		},
+		{
+			name: "upstream balance error in a stream", stream: true, body: balance, wantStatus: http.StatusOK,
+			want: []string{"event: error", "用户额度不足", "insufficient_user_quota"},
+		},
+		{
+			name: "non-JSON upstream balance error", status: http.StatusPaymentRequired, text: true, body: "Payment required: account balance is -3.20", wantStatus: http.StatusPaymentRequired,
+			want: []string{"Payment required: account balance is -3.20"},
+		},
+		{
+			name: "upstream rejects the gateway's key", status: http.StatusUnauthorized, body: rejectedKey, wantStatus: http.StatusUnauthorized,
+			want: []string{"Invalid API key.", `"code":"invalid_api_key"`, "authentication_error"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := privacyRouter(func(c *gin.Context) {
+				baseURL := tc.baseURL
+				if baseURL == "" {
+					baseURL = "https://ee.upstream-host.cn"
+				}
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, "kimi-k3.1-pro")
+				common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, baseURL)
+				switch {
+				case tc.stream:
+					c.Header("Content-Type", "text/event-stream")
+					_, err := c.Writer.WriteString("event: error\ndata: " + tc.body + "\n\n")
+					require.NoError(t, err)
+					c.Writer.Flush()
+				case tc.text:
+					c.Data(tc.status, "text/plain", []byte(tc.body))
+				default:
+					c.Data(tc.status, "application/json", []byte(tc.body))
+				}
+			})
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(requestBody)))
+
+			assert.Equal(t, tc.wantStatus, recorder.Code)
+			for _, want := range tc.want {
+				assert.Contains(t, recorder.Body.String(), want)
+			}
+			for _, hidden := range tc.hidden {
+				assert.NotContains(t, recorder.Body.String(), hidden)
+			}
+		})
+	}
+}
+
+func TestKimiChatRequestValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const highspeed = "kimi-k3.1-pro-highspeed"
+	const weatherTool = `{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}`
+	const emptyEnumTool = `{"type":"function","function":{"name":"set_color","parameters":{"type":"object","properties":{"color":{"type":"string","enum":[]}},"required":["color"]}}}`
+	for _, tc := range []struct {
+		name       string
+		model      string
+		parameters string
+		messages   string
+		field      string
+		valid      bool
+		// forwarded replaces parameters in the expected re-encoded body when
+		// validation canonicalizes the request.
+		forwarded string
+	}{
+		{name: "omitted", model: highspeed, valid: true},
+		{name: "default thinking accepts 1", model: highspeed, parameters: `,"temperature":1,"top_p":0.95`, valid: true},
+		{name: "default thinking rejects 0.7", model: highspeed, parameters: `,"temperature":0.7`, field: "temperature"},
+		{name: "thinking enabled rejects 0.6", model: highspeed, parameters: `,"thinking":{"type":"enabled"},"temperature":0.6`, field: "temperature"},
+		{name: "thinking disabled accepts 0.6", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"temperature":0.6,"top_p":0.95`, valid: true},
+		{name: "thinking disabled rejects 1", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"temperature":1`, field: "temperature"},
+		{name: "effort none conflicts with thinking enabled", model: highspeed, parameters: `,"thinking":{"type":"enabled"},"reasoning_effort":"none","temperature":0.6`, field: "reasoning_effort"},
+		{name: "effort none disables thinking for sampling", model: highspeed, parameters: `,"reasoning_effort":"none","temperature":0.6,"top_p":0.95`, valid: true, forwarded: `,"thinking":{"type":"disabled"},"temperature":0.6,"top_p":0.95`},
+		{name: "effort none rejects thinking-on temperature", model: highspeed, parameters: `,"reasoning_effort":"none","temperature":1`, field: "temperature"},
+		{name: "effort none with thinking disabled", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"reasoning_effort":"none"`, valid: true, forwarded: `,"thinking":{"type":"disabled"}`},
+		{name: "temperature zero in a streaming request", model: highspeed, parameters: `,"stream":true,"thinking":{"type":"disabled"},"temperature":0`, field: "temperature"},
+		{name: "top_p 0.5", model: highspeed, parameters: `,"top_p":0.5`, field: "top_p"},
+		{name: "thinking disabled rejects top_p 1", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"top_p":1`, field: "top_p"},
+		{name: "standard model keeps provider validation", model: "kimi-k3.1-pro", parameters: `,"temperature":0.7,"top_p":0.5`, valid: true},
+		{name: "named tool with thinking", model: highspeed, parameters: `,"thinking":{"type":"enabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, field: "tool_choice"},
+		{name: "named tool with default thinking", model: highspeed, parameters: `,"tool_choice":{"type":"function","function":{"name":"lookup"}}`, field: "tool_choice"},
+		{name: "named tool with omitted thinking type", model: "kimi-k3.1-pro", parameters: `,"thinking":{},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, field: "tool_choice"},
+		{name: "named tool with effort", model: "kimi-k3.1-pro", parameters: `,"reasoning_effort":"high","tool_choice":{"type":"function","function":{"name":"lookup"}}`, field: "tool_choice"},
+		{name: "named tool with thinking off", model: highspeed, parameters: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true},
+		{name: "named tool with standard thinking off", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true},
+		{name: "named tool with effort none", model: "kimi-k3.1-pro", parameters: `,"reasoning_effort":"none","tool_choice":{"type":"function","function":{"name":"lookup"}}`, valid: true, forwarded: `,"thinking":{"type":"disabled"},"tool_choice":{"type":"function","function":{"name":"lookup"}}`},
+		{name: "automatic tool with high effort preserved", model: highspeed, parameters: `,"thinking":{"type":"enabled","effort":"high"},"tool_choice":"auto"`, valid: true},
+		{name: "uncallable tool dropped beside a callable one", model: "kimi-k3.1-pro", parameters: `,"tools":[` + weatherTool + `,` + emptyEnumTool + `],"tool_choice":"auto"`, valid: true, forwarded: `,"tools":[` + weatherTool + `],"tool_choice":"auto"`},
+		{name: "nested uncallable tool leaves no tools", model: "kimi-k3.1-pro", parameters: `,"tools":[{"type":"function","function":{"name":"style","parameters":{"type":"object","properties":{"style":{"type":"object","properties":{"color":{"type":"string","enum":[]}},"required":["color"]}},"required":["style"]}}}],"tool_choice":"auto","max_tokens":400`, valid: true, forwarded: `,"max_tokens":400`},
+		{name: "optional empty enum property removed", model: "kimi-k3.1-pro", parameters: `,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string","enum":[]}},"required":["city"]}}}]`, valid: true, forwarded: `,"tools":[` + weatherTool + `]`},
+		{name: "named uncallable tool", model: "kimi-k3.1-pro", parameters: `,"thinking":{"type":"disabled"},"tools":[` + emptyEnumTool + `],"tool_choice":{"type":"function","function":{"name":"set_color"}}`, field: "tool_choice"},
+		{name: "required tool choice with only uncallable tools", model: highspeed, parameters: `,"tools":[` + emptyEnumTool + `],"tool_choice":"required"`, field: "tool_choice"},
+		{name: "explicit cache mode", model: "kimi-k3.1-pro", parameters: `,"prompt_cache_options":{"mode":"explicit"}`, field: "prompt_cache_options.mode"},
+		{name: "implicit cache mode", model: highspeed, parameters: `,"prompt_cache_options":{"mode":"implicit","ttl":"1h"}`, valid: true},
+		{name: "unsupported cache ttl", model: highspeed, parameters: `,"prompt_cache_options":{"ttl":"2h"}`, field: "prompt_cache_options.ttl"},
+		{name: "developer role", model: highspeed, messages: `[{"role":"developer","content":"hi"}]`, field: "messages[0].role"},
+		{name: "standard model developer role", model: "kimi-k3.1-pro", messages: `[{"role":"developer","content":"hi"}]`, field: "messages[0].role"},
+		{name: "partial assistant continuation", model: highspeed, messages: `[{"role":"user","content":"Continue"},{"role":"assistant","content":"Conclusion:","partial":true}]`, valid: true},
+		{name: "partial explicitly disabled", model: "kimi-k3.1-pro", messages: `[{"role":"user","content":"Continue"},{"role":"assistant","content":"Conclusion:","partial":false}]`, valid: true},
+		{name: "bare base64", model: highspeed, messages: `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"aGVsbG8="}}]}]`, field: "messages[0].content"},
+		{name: "image data URL", model: "kimi-k3.1-pro", messages: `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]`, valid: true},
+		{name: "other model developer role", model: "gpt-4o", messages: `[{"role":"developer","content":"hi"}]`, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/v1/chat/completions"
+			messages := tc.messages
+			if messages == "" {
+				messages = `[{"role":"user","content":"hi"}]`
+			}
+			body := fmt.Sprintf(`{"model":%q,"messages":%s%s}`, tc.model, messages, tc.parameters)
+			engine := gin.New()
+			engine.POST(path, middleware.RouteTag("relay"), func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+				common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+				c.Set(common.RequestIdKey, "gateway-request")
+				if !tc.valid {
+					controller.Relay(c, types.RelayFormatOpenAI)
+					return
+				}
+				parsed, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+				require.NoError(t, err)
+				forwarded, err := common.Marshal(parsed)
+				require.NoError(t, err)
+				expected := body
+				if tc.forwarded != "" {
+					expected = fmt.Sprintf(`{"model":%q,"messages":%s%s}`, tc.model, messages, tc.forwarded)
+				}
+				assert.JSONEq(t, expected, string(forwarded))
+				c.Status(http.StatusNoContent)
+			})
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set(common.RelayErrorPassthroughHeader, "true")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+
+			if tc.valid {
+				assert.Equal(t, http.StatusNoContent, recorder.Code)
+				return
+			}
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			var response struct {
+				Error *types.OpenAIError `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			require.NotNil(t, response.Error)
+			assert.Equal(t, "invalid_request_error", response.Error.Type)
+			assert.Equal(t, "invalid_request", response.Error.Code)
+			assert.Equal(t, tc.field, response.Error.Param)
+			assert.NotEqual(t, common.PublicRelayFailureMessage("gateway-request"), response.Error.Message)
+			assert.NotContains(t, response.Error.Message, "aGVsbG8=")
+		})
+	}
+}
+
+func TestKimiMessagesCacheTTLAndUsage(t *testing.T) {
+	service.InitHttpClient()
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 10
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const model = "kimi-k3.1-pro"
+	for _, tc := range []struct {
+		name         string
+		stream       bool
+		cacheControl string
+		wantTTL      string
+		count        string
+		wantSplit    bool
+	}{
+		{name: "1h JSON", wantTTL: "1h", count: "2048", wantSplit: true},
+		{name: "1h SSE", stream: true, wantTTL: "1h", count: "2048", wantSplit: true},
+		{name: "conflicting upstream counts", wantTTL: "1h", count: "2047"},
+		{name: "explicit cache control wins", cacheControl: `,"cache_control":{"type":"ephemeral","ttl":"5m"}`, wantTTL: "5m", count: "2048", wantSplit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const usage = `"usage":{"input_tokens":12,"output_tokens":1,"cache_creation_input_tokens":2048,"cache_read_input_tokens":0}`
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v1/messages", r.URL.Path)
+				var request struct {
+					CacheControl struct {
+						Type string `json:"type"`
+						TTL  string `json:"ttl"`
+					} `json:"cache_control"`
+					TTL *string `json:"ttl"`
+				}
+				if assert.NoError(t, common.DecodeJson(r.Body, &request)) {
+					assert.Equal(t, tc.wantTTL, request.CacheControl.TTL)
+					assert.Equal(t, "ephemeral", request.CacheControl.Type)
+					assert.Nil(t, request.TTL)
+				}
+				w.Header().Set("X-Provider", "private-provider")
+				w.Header().Set(common.KimiCacheWriteTokens5mHeader, "0")
+				w.Header().Set(common.KimiCacheWriteTokens1hHeader, tc.count)
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"model\":%q,%s}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},%s}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", model, usage, usage)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"type":"message","model":%q,"content":[{"type":"text","text":"OK"}],%s}`, model, usage)
+			}))
+			t.Cleanup(upstream.Close)
+
+			engine := privacyRouter(func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				req, err := helper.GetAndValidateClaudeRequest(c)
+				require.NoError(t, err)
+				info := &relaycommon.RelayInfo{
+					ChannelMeta: &relaycommon.ChannelMeta{
+						ChannelType:       constant.ChannelTypeSub2API,
+						ChannelBaseUrl:    upstream.URL,
+						UpstreamModelName: req.Model,
+					},
+					OriginModelName: req.Model,
+					RequestURLPath:  "/v1/messages",
+					RelayFormat:     types.RelayFormatClaude,
+					IsStream:        tc.stream,
+				}
+				adaptor := &sub2api.Adaptor{}
+				adaptor.Init(info)
+				converted, err := adaptor.ConvertClaudeRequest(c, info, req)
+				require.NoError(t, err)
+				body, err := common.Marshal(converted)
+				require.NoError(t, err)
+				response, err := adaptor.DoRequest(c, info, bytes.NewReader(body))
+				require.NoError(t, err)
+				actual, relayErr := adaptor.DoResponse(c, response.(*http.Response), info)
+				require.Nil(t, relayErr)
+				reported := actual.(*dto.Usage)
+				if tc.wantSplit {
+					assert.Equal(t, 2048, reported.ClaudeCacheCreation1hTokens)
+				} else {
+					assert.Zero(t, reported.ClaudeCacheCreation1hTokens)
+				}
+				assert.Equal(t, 2048, reported.PromptTokensDetails.CachedCreationTokens)
+			})
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(fmt.Sprintf(
+				`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":32,"ttl":"1h","stream":%t%s}`, model, tc.stream, tc.cacheControl,
+			)))
+			request.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(recorder, request)
+			response := recorder.Result()
+			defer response.Body.Close()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			assert.Equal(t, "0", response.Header.Get(common.KimiCacheWriteTokens5mHeader))
+			assert.Equal(t, tc.count, response.Header.Get(common.KimiCacheWriteTokens1hHeader))
+			assert.Empty(t, response.Header.Get("X-Provider"))
+			if tc.wantSplit {
+				assert.Contains(t, recorder.Body.String(), `"ephemeral_1h_input_tokens":2048`)
+			} else {
+				assert.NotContains(t, recorder.Body.String(), `"ephemeral_1h_input_tokens"`)
+			}
+			if tc.stream {
+				assert.Contains(t, recorder.Body.String(), "event: message_stop")
+			}
+		})
+	}
+}
+
 func TestRelayPrivacyKeepsImageAccountingAndBinaryMedia(t *testing.T) {
 	const body = `{"data":[{"b64_json":"original-image"}],"usage":{"input_tokens":19,"output_tokens":1056,"total_tokens":1075,"usage_source":"private-worker","usage_semantic":"estimated"}}`
 	for _, stream := range []bool{false, true} {
@@ -337,7 +779,7 @@ func TestRelayPrivacyHidesErrorDiagnostics(t *testing.T) {
 	assert.Contains(t, string(clean), "resume-id")
 	assert.Contains(t, string(original), "private-worker")
 	multiline := []byte("event: message\r\ndata: {\"usage\":\r\ndata: {\"total_tokens\":7,\"usage_source\":\"private-worker\"}}\r\n\r\n")
-	result := common.PublicRelaySSE(multiline, "request", true)
+	result := common.PublicRelaySSE(multiline, "request", true, nil)
 	assert.NotContains(t, string(result), "private-worker")
 	assert.Contains(t, string(result), "event: message")
 	assert.Contains(t, string(result), `"total_tokens":7`)
@@ -405,7 +847,7 @@ func TestRelayPrivacyLeavesLocalValidationAndPricingIntact(t *testing.T) {
 	engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/api/pricing", nil))
 	assert.JSONEq(t, `{"billing_expr":"customer-price-expression","group_ratio":1}`, recorder.Body.String())
 	for _, frame := range []string{"event: error\ndata: private-worker secret\n\n", "event: error\ndata: {\"message\":\"private-worker secret\"}\n\n"} {
-		clean := common.PublicRelaySSE([]byte(frame), "local-request", true)
+		clean := common.PublicRelaySSE([]byte(frame), "local-request", true, nil)
 		assert.NotContains(t, string(clean), "private-worker")
 		assert.NotContains(t, string(clean), "secret")
 		assert.Contains(t, string(clean), "local-request")

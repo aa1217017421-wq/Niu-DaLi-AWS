@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2, RefreshCw, Trash2, Power, PowerOff } from 'lucide-react'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -36,12 +36,19 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { toIntlLocale } from '@/i18n/languages'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { formatQuotaWithCurrency } from '@/lib/currency'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  getServerMessage,
+  translateServerText,
+} from '@/lib/server-error-message'
+import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -53,15 +60,25 @@ import {
   disableAllMultiKeys,
   deleteDisabledMultiKeys,
 } from '../../api'
-import { MULTI_KEY_FILTER_OPTIONS } from '../../constants'
+import {
+  CHANNEL_TYPE_TASK_PLUGIN,
+  MULTI_KEY_FILTER_OPTIONS,
+  MULTI_KEY_MODES,
+  SENSITIVE_MASK,
+} from '../../constants'
 import {
   channelsQueryKeys,
+  formatResponseTime,
   formatTimestamp,
   getMultiKeyStatusConfig,
   getMultiKeyConfirmMessage,
+  getResponseTimeConfig,
+  handleTestChannel,
   isDestructiveAction,
 } from '../../lib'
+import { formatChannelBalanceSummary } from '../../lib/channel-balance'
 import type { KeyStatus, MultiKeyConfirmAction } from '../../types'
+import { ChannelBalanceDetails } from '../channel-balance-details'
 import { useChannels } from '../channels-provider'
 import { StatisticsCard } from './multi-key-statistics-card'
 import { MultiKeyTableRowActions } from './multi-key-table-row-actions'
@@ -71,12 +88,30 @@ type MultiKeyManageDialogProps = {
   onOpenChange: (open: boolean) => void
 }
 
+type KeyTestResult = {
+  success: boolean
+  responseTime?: number
+  message?: string
+}
+
+// Test state is keyed by channel and key so a test that finishes after the
+// dialog switched channels cannot land on another channel's row.
+function keyTestId(channelId: number, keyIndex: number) {
+  return `${channelId}:${keyIndex}`
+}
+
 export function MultiKeyManageDialog({
   open,
   onOpenChange,
 }: MultiKeyManageDialogProps) {
-  const { t } = useTranslation()
-  const { currentRow } = useChannels()
+  const { t, i18n } = useTranslation()
+  const { currentRow, sensitiveVisible } = useChannels()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  // A plugin channel queries the balance of each key.
+  const keyBalances =
+    currentRow?.type === CHANNEL_TYPE_TASK_PLUGIN
+      ? currentRow.balance_detail?.keys
+      : undefined
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const canEditSensitive = hasPermission(
@@ -95,18 +130,44 @@ export function MultiKeyManageDialog({
   const [enabledCount, setEnabledCount] = useState(0)
   const [manualDisabledCount, setManualDisabledCount] = useState(0)
   const [autoDisabledCount, setAutoDisabledCount] = useState(0)
+  const [balanceFailureThreshold, setBalanceFailureThreshold] = useState(0)
 
   // UI state
   const [statusFilter, setStatusFilter] = useState<number | null>(null)
   const [confirmAction, setConfirmAction] =
     useState<MultiKeyConfirmAction | null>(null)
   const [isPerformingAction, setIsPerformingAction] = useState(false)
+  const [testingKeys, setTestingKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
+  const [testResults, setTestResults] = useState<Record<string, KeyTestResult>>(
+    {}
+  )
+  // A confirmed action reloads the table, which can remove the button that
+  // asked for it. Focus then comes back into this dialog rather than to
+  // whatever opened the dialog, so the next Escape closes only this dialog.
+  const confirmOpenerRef = useRef<HTMLElement | null>(null)
+  const bodyRef = useRef<HTMLDivElement>(null)
+
+  const openConfirm = (action: MultiKeyConfirmAction) => {
+    const opener = document.activeElement
+    confirmOpenerRef.current = opener instanceof HTMLElement ? opener : null
+    setConfirmAction(action)
+  }
+
+  const getConfirmFinalFocus = () => {
+    const opener = confirmOpenerRef.current
+    return opener && bodyRef.current?.contains(opener)
+      ? opener
+      : bodyRef.current
+  }
 
   // Reset and load data when dialog opens
   useEffect(() => {
     if (open && currentRow) {
       setCurrentPage(1)
       setStatusFilter(null)
+      setTestResults({})
       loadKeyStatus(1, pageSize, null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -137,6 +198,7 @@ export function MultiKeyManageDialog({
         setEnabledCount(response.data.enabled_count || 0)
         setManualDisabledCount(response.data.manual_disabled_count || 0)
         setAutoDisabledCount(response.data.auto_disabled_count || 0)
+        setBalanceFailureThreshold(response.data.balance_failure_threshold || 0)
       } else {
         handleServerError(response, t('Failed to load key status'))
       }
@@ -191,8 +253,12 @@ export function MultiKeyManageDialog({
       }
 
       if (response?.success) {
-        toast.success(response.message || t('Operation successful'))
+        toast.success(getServerMessage(response) || t('Operation successful'))
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        // A plugin channel's edit drawer lists the same lines beside this dialog.
+        queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.pluginCredentials(currentRow.id),
+        })
 
         // Reload data - reset to page 1 for bulk actions
         const isBulkAction = type.includes('all') || type === 'delete-disabled'
@@ -211,6 +277,57 @@ export function MultiKeyManageDialog({
       setIsPerformingAction(false)
       setConfirmAction(null)
     }
+  }
+
+  const handleTestKey = async (keyIndex: number) => {
+    if (!currentRow) return
+    const testId = keyTestId(currentRow.id, keyIndex)
+    setTestingKeys((prev) => new Set(prev).add(testId))
+    await handleTestChannel(
+      currentRow.id,
+      { keyIndex },
+      (success, responseTime, error) => {
+        setTestResults((prev) => ({
+          ...prev,
+          [testId]: { success, responseTime, message: error },
+        }))
+      }
+    )
+    setTestingKeys((prev) => {
+      const next = new Set(prev)
+      next.delete(testId)
+      return next
+    })
+  }
+
+  const renderTestResult = (keyIndex: number) => {
+    if (!currentRow) return null
+    const result = testResults[keyTestId(currentRow.id, keyIndex)]
+    if (!result) return null
+    if (!result.success) {
+      return (
+        <StatusBadge
+          label={t('Test failed')}
+          variant='danger'
+          copyable={false}
+          title={result.message}
+        />
+      )
+    }
+    const responseTime = result.responseTime ?? 0
+    return (
+      <StatusBadge
+        label={
+          responseTime > 0
+            ? t('Test passed · {{duration}}', {
+                duration: formatResponseTime(responseTime, t),
+              })
+            : t('Test passed')
+        }
+        variant={getResponseTimeConfig(responseTime).variant}
+        copyable={false}
+      />
+    )
   }
 
   const renderStatusBadge = (status: number) => {
@@ -247,11 +364,12 @@ export function MultiKeyManageDialog({
             />
             {currentRow.channel_info?.multi_key_mode && (
               <StatusBadge
-                label={
-                  currentRow.channel_info.multi_key_mode === 'random'
-                    ? t('Random')
-                    : t('Polling')
-                }
+                label={t(
+                  MULTI_KEY_MODES.find(
+                    (option) =>
+                      option.value === currentRow.channel_info.multi_key_mode
+                  )?.label ?? 'Random'
+                )}
                 variant='neutral'
                 copyable={false}
               />
@@ -261,12 +379,19 @@ export function MultiKeyManageDialog({
         description={t(
           'Manage multi-key status and configuration for this channel'
         )}
-        contentClassName='flex max-h-[min(90dvh,var(--dialog-available-height))] max-w-5xl flex-col'
+        // Key balances add a column, which needs the wider dialog.
+        contentClassName={cn(
+          'flex max-h-[min(90dvh,var(--dialog-available-height))] max-w-5xl flex-col',
+          keyBalances && 'sm:max-w-5xl'
+        )}
         titleClassName='flex items-center gap-2'
         contentHeight='min(72vh, 720px)'
         bodyClassName='space-y-4'
       >
-        <div className='flex min-h-0 flex-1 flex-col space-y-4 overflow-hidden'>
+        <div
+          ref={bodyRef}
+          className='flex min-h-0 flex-1 flex-col space-y-4 overflow-hidden'
+        >
           {/* Statistics */}
           <div className='grid shrink-0 grid-cols-3 gap-3'>
             <StatisticsCard
@@ -326,7 +451,7 @@ export function MultiKeyManageDialog({
                 <Button
                   variant='default'
                   size='sm'
-                  onClick={() => setConfirmAction({ type: 'enable-all' })}
+                  onClick={() => openConfirm({ type: 'enable-all' })}
                 >
                   <Power className='mr-2 h-4 w-4' />
                   {t('Enable All')}
@@ -337,7 +462,7 @@ export function MultiKeyManageDialog({
                 <Button
                   variant='destructive'
                   size='sm'
-                  onClick={() => setConfirmAction({ type: 'disable-all' })}
+                  onClick={() => openConfirm({ type: 'disable-all' })}
                 >
                   <PowerOff className='mr-2 h-4 w-4' />
                   {t('Disable All')}
@@ -350,7 +475,7 @@ export function MultiKeyManageDialog({
                   size='sm'
                   onClick={() => {
                     if (!canEditSensitive) return
-                    setConfirmAction({ type: 'delete-disabled' })
+                    openConfirm({ type: 'delete-disabled' })
                   }}
                   disabled={!canEditSensitive}
                   title={
@@ -385,7 +510,8 @@ export function MultiKeyManageDialog({
             )}
             {!isLoading && !(keys.length === 0) && (
               <StaticDataTable
-                className='rounded-none border-0'
+                // Pinned cells must be opaque; match the dialog surface.
+                className='rounded-none border-0 [--table-header-bg:var(--popover)] [--table-pinned-bg:var(--popover)]'
                 tableClassName='min-w-[800px]'
                 data={keys}
                 getRowKey={(key) => key.index}
@@ -400,15 +526,74 @@ export function MultiKeyManageDialog({
                   {
                     id: 'status',
                     header: t('Status'),
-                    className: 'w-32',
-                    cell: (key) => renderStatusBadge(key.status),
+                    className: 'w-36',
+                    cell: (key) => (
+                      <div className='flex flex-col items-start gap-1'>
+                        {renderStatusBadge(key.status)}
+                        {renderTestResult(key.index)}
+                        {key.status === 1 &&
+                          (key.balance_failures ?? 0) > 0 && (
+                            <span className='text-warning text-xs'>
+                              {t('Balance failures: {{count}}/{{threshold}}', {
+                                count: key.balance_failures,
+                                threshold: balanceFailureThreshold,
+                              })}
+                            </span>
+                          )}
+                      </div>
+                    ),
                   },
+                  {
+                    id: 'used-quota',
+                    header: t('Used Quota'),
+                    className: 'w-32',
+                    cellClassName: 'font-mono text-sm',
+                    cell: (key) =>
+                      sensitiveVisible
+                        ? formatQuotaWithCurrency(key.used_quota ?? 0, {
+                            digitsLarge: 2,
+                            digitsSmall: 4,
+                          })
+                        : SENSITIVE_MASK,
+                  },
+                  ...(keyBalances
+                    ? [
+                        {
+                          id: 'balance',
+                          header: t('Balance'),
+                          className: 'w-48',
+                          cellClassName: 'text-sm',
+                          cell: (key: KeyStatus) => {
+                            const result = keyBalances[String(key.index)]
+                            if (!result) return '-'
+                            // Wraps, so the key actions stay in view.
+                            return (
+                              <div className='max-w-56 space-y-0.5 whitespace-normal'>
+                                <div className='font-medium'>
+                                  {/* A key has no USD balance of its own. */}
+                                  {formatChannelBalanceSummary(
+                                    result,
+                                    Number.NaN,
+                                    { locale }
+                                  )}
+                                </div>
+                                <ChannelBalanceDetails
+                                  result={result}
+                                  className='text-muted-foreground'
+                                />
+                              </div>
+                            )
+                          },
+                        },
+                      ]
+                    : []),
                   {
                     id: 'reason',
                     header: t('Disabled Reason'),
                     className: 'min-w-[200px]',
                     cellClassName: 'max-w-xs truncate text-sm',
-                    cell: (key) => key.reason || '-',
+                    cell: (key) =>
+                      key.reason ? translateServerText(t, key.reason) : '-',
                   },
                   {
                     id: 'disabled-time',
@@ -421,12 +606,18 @@ export function MultiKeyManageDialog({
                     id: 'actions',
                     header: t('Actions'),
                     className: 'text-right',
+                    // The table is wider than the dialog on most screens.
+                    pinned: 'right',
                     cell: (key) => (
                       <MultiKeyTableRowActions
                         keyIndex={key.index}
                         status={key.status}
                         canDelete={canEditSensitive}
-                        onAction={setConfirmAction}
+                        isTesting={testingKeys.has(
+                          keyTestId(currentRow.id, key.index)
+                        )}
+                        onAction={openConfirm}
+                        onTest={() => handleTestKey(key.index)}
                       />
                     ),
                   },
@@ -476,6 +667,7 @@ export function MultiKeyManageDialog({
         destructive={isDestructiveAction(confirmAction)}
         isLoading={isPerformingAction}
         handleConfirm={performAction}
+        finalFocus={getConfirmFinalFocus}
       />
     </>
   )

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -37,7 +40,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	gin.SetMode(gin.TestMode)
 	require.NoError(t, i18n.Init())
 	previousDB, previousLogDB := model.DB, model.LOG_DB
-	previousRedisEnabled := common.RedisEnabled
+	previousRedisEnabled, previousSecret := common.RedisEnabled, common.SessionSecret
 	previousMainDatabaseType, previousLogDatabaseType := common.MainDatabaseType(), common.LogDatabaseType()
 	dialect := os.Getenv("TEST_MANAGE_USER_DIALECT")
 	if dialect == "" {
@@ -55,11 +58,12 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	}
 	model.DB, model.LOG_DB = db, logDB
 	common.RedisEnabled = false
+	common.SessionSecret = "manage-user-test-secret"
 	common.SetDatabaseTypes(databaseTypes[dialect], databaseTypes[dialect])
 
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
-		common.RedisEnabled = previousRedisEnabled
+		common.RedisEnabled, common.SessionSecret = previousRedisEnabled, previousSecret
 		common.SetDatabaseTypes(previousMainDatabaseType, previousLogDatabaseType)
 		sqlDB, err := db.DB()
 		if err == nil {
@@ -72,7 +76,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 			}
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserGroupAssignment{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserGroupAssignment{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}))
 	require.NoError(t, model.InitializeUserGroupAssignments())
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	versionQuery := "SELECT version()"
@@ -133,17 +137,47 @@ func TestUserCreatorColumnMigrationPreservesRowsAndIsIdempotent(t *testing.T) {
 
 func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return performVerifiedManageUserRequest(t, body, service.AuthIdentity{UserID: 9999}, "")
+}
+
+// performVerifiedManageUserRequest drives ManageUser as the root operator from
+// a dashboard login session, carrying the step-up proof status or role changes need.
+func performVerifiedManageUserRequest(t *testing.T, body string, identity service.AuthIdentity, proof string) *httptest.ResponseRecorder {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	c.Set("id", 9999)
+	if proof != "" {
+		c.Request.Header.Set("X-Security-Proof", proof)
+	}
+	c.Set("id", identity.UserID)
 	c.Set("role", common.RoleRootUser)
 	c.Set("username", "root-operator")
+	c.Set("session_id", identity.SessionID)
+	c.Set("auth_version", identity.UserAuthVersion)
+	c.Set("session_version", identity.SessionVersion)
 	c.Set(common.RequestIdKey, "quota-test-request")
 	ManageUser(c)
 	return recorder
+}
+
+// manageUserProof signs the root operator in and issues a password-method proof
+// bound to one ManageUser operation.
+func manageUserProof(t *testing.T, db *gorm.DB, operation service.VerificationOperation) (service.AuthIdentity, string) {
+	t.Helper()
+	operator := createQuotaTestOperator(t, db, common.RoleRootUser)
+	require.NoError(t, model.PublishUserAuthCache(operator.Id))
+	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "manage-user-test")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	binding, err := service.BindVerificationOperation(operation)
+	require.NoError(t, err)
+	proof, _, err := service.IssueSecurityProof(identity, service.VerificationMethodPassword, binding)
+	require.NoError(t, err)
+	return identity, proof
 }
 
 func TestManageUserDisableAdvancesAuthVersionOnceAndRevokesSession(t *testing.T) {
@@ -160,7 +194,8 @@ func TestManageUserDisableAdvancesAuthVersionOnceAndRevokesSession(t *testing.T)
 		LastActiveAt: now, ExpiresAt: now + 3600,
 	}).Error)
 
-	recorder := performManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"disable"}`, user.Id))
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"disable"}`, user.Id))})
+	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"disable"}`, user.Id), identity, proof)
 	assert.Equal(t, http.StatusOK, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
 
@@ -201,7 +236,8 @@ func TestManageUserDemoteAdvancesAuthVersionAndRevokesSessionsOnce(t *testing.T)
 		}
 	}))
 
-	recorder := performManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"demote"}`, user.Id))
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"demote"}`, user.Id))})
+	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"demote"}`, user.Id), identity, proof)
 	assert.Equal(t, http.StatusOK, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
 
@@ -227,7 +263,8 @@ func TestManageUserDeleteReturnsImmediatelyAndUnknownActionFails(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&deleted).Error)
 
-	recorder := performManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"delete"}`, deleted.Id))
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, deleted.Id))})
+	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"delete"}`, deleted.Id), identity, proof)
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
 	var deletedCount int64
 	require.NoError(t, db.Unscoped().Model(&model.User{}).Where("id = ? AND deleted_at IS NOT NULL", deleted.Id).Count(&deletedCount).Error)
@@ -250,7 +287,7 @@ func createQuotaTestOperator(t *testing.T, db *gorm.DB, role int) model.User {
 	if role == 0 {
 		role = common.RoleRootUser
 	}
-	operator := model.User{Id: 9999, Username: "root-operator", Role: role, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "root-operator-aff"}
+	operator := model.User{Id: 9999, Username: "root-operator", Password: "root-operator-hash", Role: role, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "root-operator-aff"}
 	require.NoError(t, db.Create(&operator).Error)
 	return operator
 }
@@ -280,7 +317,7 @@ func TestManageUserQuotaRecordsTopupAndAudit(t *testing.T) {
 			require.NoError(t, db.First(&user, user.Id).Error)
 			assert.Equal(t, tc.wantQuota, user.Quota)
 
-			logs, total, err := model.GetAllLogs(model.LogTypeTopup, 0, 0, "", "", "", 0, 20, 0, "", "", "")
+			logs, total, err := model.GetAllLogs(model.LogFilter{Type: model.LogTypeTopup}, 0, 20)
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, total)
 			require.Len(t, logs, 1)
@@ -292,7 +329,7 @@ func TestManageUserQuotaRecordsTopupAndAudit(t *testing.T) {
 			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 			assert.Equal(t, &model.AuditAdminInfo{AdminID: 9999, AdminUsername: "root-operator", AdminRole: common.RoleRootUser, AuthMethod: "session"}, other.AdminInfo)
 
-			logs, total, err = model.GetUserLogs(user.Id, model.LogTypeTopup, 0, 0, "", "", 0, 20, "", "", "")
+			logs, total, err = model.GetUserLogs(user.Id, model.LogFilter{Type: model.LogTypeTopup}, 0, 20)
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, total)
 			require.Len(t, logs, 1)
@@ -313,7 +350,7 @@ func TestManageUserQuotaRecordsTopupAndAudit(t *testing.T) {
 			assert.Equal(t, "quota-test-request", logs[0].RequestId)
 			assert.Empty(t, logs[0].Ip, "recipient logs must not disclose the administrator IP")
 
-			logs, total, err = model.GetUserLogs(9999, model.LogTypeTopup, 0, 0, "", "", 0, 20, "", "", "")
+			logs, total, err = model.GetUserLogs(9999, model.LogFilter{Type: model.LogTypeTopup}, 0, 20)
 			require.NoError(t, err)
 			assert.Zero(t, total)
 			assert.Empty(t, logs)
@@ -661,22 +698,180 @@ func TestManageUserQuotaCacheUsesCommittedIntegerDifference(t *testing.T) {
 }
 
 // managerRequest exercises the real dashboard role middleware as well as the
-// object-level checks. Each test supplies its own user/database state.
+// object-level checks. Each test supplies its own user/database state. The
+// operator signs in through a dashboard session and, like the console, attaches
+// the step-up proof the route requires, so these tests exercise authorization
+// rather than the proof itself.
 func managerRequest(t *testing.T, operator model.User, method, path, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
 	return managerRequestWithRoute(t, operator, method, path, path, body, handler)
 }
 
 func managerRequestWithRoute(t *testing.T, operator model.User, method, route, path, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
 	t.Helper()
+	return managerRequestAs(t, operator, method, route, path, body, handler, true)
+}
+
+// managerRequestWithoutProof sends the same dashboard request without a
+// step-up proof.
+func managerRequestWithoutProof(t *testing.T, operator model.User, method, route, path, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+	t.Helper()
+	return managerRequestAs(t, operator, method, route, path, body, handler, false)
+}
+
+func managerRequestAs(t *testing.T, operator model.User, method, route, path, body string, handler gin.HandlerFunc, withProof bool) *httptest.ResponseRecorder {
+	t.Helper()
 	ensureManageUserGroups(t, model.DB, operator.Id, []string{operator.Group})
 	router := gin.New()
 	router.Handle(method, route, middleware.UserManagementAuth(), handler)
 	request := httptest.NewRequest(method, path, strings.NewReader(body))
-	request.Header.Set("Authorization", "Bearer "+operator.GetAccessToken())
 	request.Header.Set("Content-Type", "application/json")
+	if identity, token, ok := managerDashboardSession(t, operator.Id); ok {
+		request.Header.Set("Authorization", "Bearer "+token)
+		if withProof {
+			if operation, needed := managerStepUpOperation(t, method, route, path, body); needed {
+				if proof, ok := managerStepUpProof(t, identity, operation); ok {
+					request.Header.Set("X-Security-Proof", proof)
+				}
+			}
+		}
+	} else {
+		// Accounts that cannot open a session (disabled, never versioned) keep
+		// the legacy access token so the middleware still rejects them itself.
+		request.Header.Set("Authorization", "Bearer "+operator.GetAccessToken())
+	}
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 	return response
+}
+
+type managerSessionCredential struct {
+	identity service.AuthIdentity
+	token    string
+}
+
+var (
+	managerSessionsMu sync.Mutex
+	managerSessions   = map[*testing.T]map[int]managerSessionCredential{}
+)
+
+// managerDashboardSession reuses one login per operator while it stays valid
+// and signs in again after a role or status change revoked it, as the console
+// would.
+func managerDashboardSession(t *testing.T, userID int) (service.AuthIdentity, string, bool) {
+	t.Helper()
+	managerSessionsMu.Lock()
+	defer managerSessionsMu.Unlock()
+	sessions, ok := managerSessions[t]
+	if !ok {
+		sessions = map[int]managerSessionCredential{}
+		managerSessions[t] = sessions
+		t.Cleanup(func() {
+			managerSessionsMu.Lock()
+			delete(managerSessions, t)
+			managerSessionsMu.Unlock()
+		})
+	}
+	if cached, ok := sessions[userID]; ok {
+		if _, _, err := service.ValidateLoginSession(cached.identity); err == nil {
+			return cached.identity, cached.token, true
+		}
+	}
+	bundle, err := service.CreateLoginSession(userID, "password", "127.0.0.1", "user-manage-test")
+	if err != nil {
+		delete(sessions, userID)
+		return service.AuthIdentity{}, "", false
+	}
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	sessions[userID] = managerSessionCredential{identity: identity, token: bundle.AccessToken}
+	return identity, bundle.AccessToken, true
+}
+
+// managerStepUpOperation mirrors the step-up scope each user-management route
+// asks for after the merge.
+func managerStepUpOperation(t *testing.T, method, route, path, body string) (service.VerificationOperation, bool) {
+	t.Helper()
+	var request struct {
+		Id               int             `json:"id"`
+		Role             int             `json:"role"`
+		Action           string          `json:"action"`
+		Password         string          `json:"password"`
+		AdminPermissions json.RawMessage `json:"admin_permissions"`
+	}
+	if strings.TrimSpace(body) != "" {
+		if err := common.Unmarshal([]byte(body), &request); err != nil {
+			return service.VerificationOperation{}, false
+		}
+	}
+	operation := func(scope string, context any) (service.VerificationOperation, bool) {
+		payload, err := common.Marshal(context)
+		require.NoError(t, err)
+		return service.VerificationOperation{Scope: scope, Context: payload}, true
+	}
+	switch {
+	case method == http.MethodPost && route == "/api/user/":
+		if request.Role > common.RoleCommonUser {
+			return operation(service.VerificationScopeAdminUserCreate, service.AdminUserCreateContext{Role: request.Role})
+		}
+	case method == http.MethodPut && route == "/api/user/":
+		if request.Password != "" || (len(request.AdminPermissions) > 0 && string(request.AdminPermissions) != "null") {
+			return operation(service.VerificationScopeAdminUserUpdate, service.AdminUserContext{UserID: request.Id})
+		}
+	case method == http.MethodPost && route == "/api/user/manage":
+		switch request.Action {
+		case "add_quota":
+		case "delete":
+			return operation(service.VerificationScopeAdminUserDelete, service.AdminUserContext{UserID: request.Id})
+		default:
+			return operation(service.VerificationScopeAdminUserManage, service.AdminUserManageContext{UserID: request.Id, Action: request.Action})
+		}
+	case method == http.MethodDelete && route == "/api/user/:id":
+		id, err := strconv.Atoi(strings.TrimPrefix(path, "/api/user/"))
+		if err == nil {
+			return operation(service.VerificationScopeAdminUserDelete, service.AdminUserContext{UserID: id})
+		}
+	}
+	return service.VerificationOperation{}, false
+}
+
+// managerStepUpProof issues a proof with the first method the operator could
+// really use. Operators the policy forbids get none, so the handler's own
+// refusal is what the test observes.
+func managerStepUpProof(t *testing.T, identity service.AuthIdentity, operation service.VerificationOperation) (string, bool) {
+	t.Helper()
+	binding, err := service.BindVerificationOperation(operation)
+	if err != nil {
+		t.Logf("no step-up proof for %s: %v", operation.Scope, err)
+		return "", false
+	}
+	requirements, err := service.GetVerificationRequirements(identity, operation.Scope)
+	if err != nil {
+		t.Logf("no step-up proof for %s: %v", operation.Scope, err)
+		return "", false
+	}
+	if !slices.ContainsFunc(requirements.Methods, func(option service.VerificationMethodOption) bool { return option.Available }) {
+		// Fixture operators often have no sign-in factor at all; give them the
+		// password every console account can fall back to.
+		hash, err := common.HashAccountPassword("operator-step-up-password")
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", identity.UserID).Update("password", hash).Error)
+		if requirements, err = service.GetVerificationRequirements(identity, operation.Scope); err != nil {
+			t.Logf("no step-up proof for %s: %v", operation.Scope, err)
+			return "", false
+		}
+	}
+	for _, option := range requirements.Methods {
+		if !option.Available {
+			continue
+		}
+		proof, _, err := service.IssueSecurityProof(identity, option.Method, binding)
+		if err != nil {
+			return "", false
+		}
+		return proof, true
+	}
+	t.Logf("no step-up proof for %s: no available method in %+v", operation.Scope, requirements.Methods)
+	return "", false
 }
 
 func ensureManageUserGroups(t *testing.T, db *gorm.DB, userID int, groups []string) {
@@ -1199,9 +1394,11 @@ func TestUserManagerPasswordResetRequiresBoundSingleUseProof(t *testing.T) {
 				if tc.proofCase == "wrong_target" {
 					targetID++
 				}
-				payload, err := common.Marshal(service.UserPasswordResetContext{TargetUserID: targetID})
+				// Setting a managed user's password in the edit drawer uses the
+				// same admin.user.update step-up as an administrator's edit.
+				payload, err := common.Marshal(service.AdminUserContext{UserID: targetID})
 				require.NoError(t, err)
-				proof = issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeUserPasswordReset, Context: payload}, service.VerificationMethodPassword)
+				proof = issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAdminUserUpdate, Context: payload}, service.VerificationMethodPassword)
 			}
 			if tc.proofCase == "expired" {
 				require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", model.AuthFlowPurposeSecurityProof).Update("expires_at", time.Now().Add(-time.Minute)).Error)
@@ -1255,7 +1452,7 @@ func TestAdminPasswordResetSendsTargetBoundEmailAfterStepUp(t *testing.T) {
 		c.Set("role", common.RoleAdminUser)
 		UpdateUser(c)
 	})
-	assert.Contains(t, updateResponse.Body.String(), "管理员不能直接设置其他用户的密码")
+	assert.Contains(t, updateResponse.Body.String(), "Administrators cannot set another user's password directly")
 	stored := model.User{}
 	require.NoError(t, model.DB.First(&stored, target.Id).Error)
 	assert.Equal(t, passwordHash, stored.Password)
@@ -1701,7 +1898,8 @@ func TestManagedUsersWithChildrenCannotBeDeletedOrDemoted(t *testing.T) {
 					response := managerRequest(t, admin, http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"delete"}`, parent.Id), ManageUser)
 					assert.Contains(t, response.Body.String(), `"success":false`)
 				case "direct hard delete":
-					assert.ErrorIs(t, model.HardDeleteUserById(parent.Id), model.ErrManagedUserHasChildren)
+					_, err := model.HardDeleteUserById(parent.Id)
+					assert.ErrorIs(t, err, model.ErrManagedUserHasChildren)
 				case "demote":
 					response := managerRequest(t, admin, http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"demote"}`, parent.Id), ManageUser)
 					assert.Contains(t, response.Body.String(), `"success":false`)
@@ -1803,4 +2001,274 @@ func TestUserManagerQuotaRejectsUnsynchronizedBatchWithoutRedis(t *testing.T) {
 	require.NoError(t, db.First(&child, child.Id).Error)
 	assert.Equal(t, 1000, manager.Quota)
 	assert.Zero(t, child.Quota)
+}
+
+const (
+	viewerRoleRootOnly   = "Only the root user can grant or revoke the read-only admin role"
+	viewerRoleCommonOnly = "Only common users can be made read-only admins"
+)
+
+// viewerRoleRequest drives a user-management handler as an operator of the
+// given role on the root operator's dashboard session, with an optional
+// step-up proof.
+func viewerRoleRequest(identity service.AuthIdentity, operatorRole int, path, body, proof string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	if proof != "" {
+		c.Request.Header.Set("X-Security-Proof", proof)
+	}
+	c.Set("id", identity.UserID)
+	c.Set("role", operatorRole)
+	c.Set("username", "operator")
+	c.Set("session_id", identity.SessionID)
+	c.Set("auth_version", identity.UserAuthVersion)
+	c.Set("session_version", identity.SessionVersion)
+	handler(c)
+	return recorder
+}
+
+// TestManageUserViewerRoleIsRootOnly protects the read-only viewer contract:
+// only root may grant or revoke the viewer role, only common users can become
+// viewers, and either change needs the operator's step-up proof.
+func TestManageUserViewerRoleIsRootOnly(t *testing.T) {
+	cases := []struct {
+		name         string
+		operatorRole int
+		targetRole   int
+		action       string
+		withProof    bool
+		wantRefusal  string // empty when the role change succeeds
+		wantRole     int
+	}{
+		{"root grants viewer to common user", common.RoleRootUser, common.RoleCommonUser, "set_viewer", true, "", common.RoleViewerUser},
+		{"root grant without step-up proof is refused", common.RoleRootUser, common.RoleCommonUser, "set_viewer", false, "SECURITY_PROOF_REQUIRED", common.RoleCommonUser},
+		{"admin cannot grant viewer", common.RoleAdminUser, common.RoleCommonUser, "set_viewer", true, viewerRoleRootOnly, common.RoleCommonUser},
+		{"root cannot turn admin into viewer", common.RoleRootUser, common.RoleAdminUser, "set_viewer", true, viewerRoleCommonOnly, common.RoleAdminUser},
+		{"viewer is not re-granted", common.RoleRootUser, common.RoleViewerUser, "set_viewer", true, viewerRoleCommonOnly, common.RoleViewerUser},
+		{"root revokes viewer", common.RoleRootUser, common.RoleViewerUser, "demote", true, "", common.RoleCommonUser},
+		{"root revoke without step-up proof is refused", common.RoleRootUser, common.RoleViewerUser, "demote", false, "SECURITY_PROOF_REQUIRED", common.RoleViewerUser},
+		{"admin cannot revoke viewer", common.RoleAdminUser, common.RoleViewerUser, "demote", true, viewerRoleRootOnly, common.RoleViewerUser},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			previousMaster := common.IsMasterNode
+			common.IsMasterNode = false
+			t.Cleanup(func() { common.IsMasterNode = previousMaster })
+			require.NoError(t, authz.Init(db))
+
+			target := model.User{
+				Username: "viewer-target", Password: "password", Role: tc.targetRole,
+				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+			}
+			require.NoError(t, db.Create(&target).Error)
+			identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":%q}`, target.Id, tc.action))})
+			if !tc.withProof {
+				proof = ""
+			}
+
+			recorder := viewerRoleRequest(identity, tc.operatorRole, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":%q}`, target.Id, tc.action), proof, ManageUser)
+
+			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantRefusal == ""))
+			if tc.wantRefusal != "" {
+				assert.Contains(t, recorder.Body.String(), tc.wantRefusal)
+			}
+			var updated model.User
+			require.NoError(t, db.First(&updated, target.Id).Error)
+			assert.Equal(t, tc.wantRole, updated.Role)
+			if tc.wantRefusal == "" {
+				assert.Greater(t, updated.AuthVersion, int64(1), "role change must invalidate existing sessions")
+			}
+		})
+	}
+}
+
+// TestCreateUserViewerRoleIsRootOnly: only root creates a read-only viewer,
+// and like creating an administrator it needs a step-up proof bound to the role.
+func TestCreateUserViewerRoleIsRootOnly(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = false
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	require.NoError(t, authz.Init(db))
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserCreate, Context: []byte(fmt.Sprintf(`{"role":%d}`, common.RoleViewerUser))})
+	// The refused cases run first: they must not consume the proof.
+	for _, tc := range []struct {
+		operatorRole int
+		username     string
+		proof        string
+		wantRefusal  string
+	}{
+		{common.RoleAdminUser, "admin-made-viewer", proof, viewerRoleRootOnly},
+		{common.RoleRootUser, "root-viewer-noproof", "", "SECURITY_PROOF_REQUIRED"},
+		{common.RoleRootUser, "root-made-viewer", proof, ""},
+	} {
+		body := fmt.Sprintf(`{"username":%q,"password":"password123","role":%d}`, tc.username, common.RoleViewerUser)
+		recorder := viewerRoleRequest(identity, tc.operatorRole, "/api/user/", body, tc.proof, CreateUser)
+
+		assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantRefusal == ""), tc.username)
+		if tc.wantRefusal != "" {
+			assert.Contains(t, recorder.Body.String(), tc.wantRefusal, tc.username)
+		}
+		var created model.User
+		err := db.Where("username = ?", tc.username).First(&created).Error
+		if tc.wantRefusal != "" {
+			assert.ErrorIs(t, err, gorm.ErrRecordNotFound, tc.username)
+			continue
+		}
+		require.NoError(t, err, tc.username)
+		assert.Equal(t, common.RoleViewerUser, created.Role)
+	}
+}
+
+// Saving notification settings starts from what the user stored: fields the
+// form does not manage stay, and switches an older client leaves out keep
+// their stored values. Only administrators change the channel and upstream
+// switches, and a threshold of 0 means the site default.
+func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
+	on, off := true, false
+	stored := dto.UserSetting{
+		NotifyType:                       dto.NotifyTypeBark,
+		BarkUrl:                          "https://api.day.app/key/{{title}}/{{content}}",
+		QuotaWarningThreshold:            500000,
+		QuotaWarningEnabled:              &off,
+		ChannelNotifyEnabled:             &on,
+		UpstreamModelUpdateNotifyEnabled: true,
+		Language:                         "zhCN",
+		SidebarModules:                   `{"chat":{"enabled":true}}`,
+		BillingPreference:                "wallet_only",
+	}
+	kept := func(setting dto.UserSetting) dto.UserSetting {
+		setting.Language, setting.SidebarModules, setting.BillingPreference = stored.Language, stored.SidebarModules, stored.BillingPreference
+		return setting
+	}
+	switchesChanged := `{"notify_type":"email","quota_warning_threshold":0,"quota_warning_enabled":true,"channel_notify_enabled":false,"upstream_model_update_notify_enabled":false}`
+	for _, tc := range []struct {
+		name        string
+		role        int
+		body        string
+		wantSuccess bool
+		want        dto.UserSetting
+	}{
+		{
+			name:        "older client without the new switches",
+			role:        common.RoleAdminUser,
+			body:        `{"notify_type":"webhook","quota_warning_threshold":2000,"webhook_url":"https://example.com/hook","webhook_secret":"hook-secret","accept_unset_model_ratio_model":true,"record_ip_log":true}`,
+			wantSuccess: true,
+			want: kept(dto.UserSetting{
+				NotifyType: dto.NotifyTypeWebhook, WebhookUrl: "https://example.com/hook", WebhookSecret: "hook-secret",
+				QuotaWarningThreshold: 2000, QuotaWarningEnabled: &off, ChannelNotifyEnabled: &on, UpstreamModelUpdateNotifyEnabled: true,
+				AcceptUnsetRatioModel: true, RecordIpLog: true,
+			}),
+		},
+		{
+			name:        "administrator changes the switches and uses the site default threshold",
+			role:        common.RoleAdminUser,
+			body:        switchesChanged,
+			wantSuccess: true,
+			want:        kept(dto.UserSetting{NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &on, ChannelNotifyEnabled: &off}),
+		},
+		{
+			name:        "user cannot change the administrator switches",
+			role:        common.RoleCommonUser,
+			body:        switchesChanged,
+			wantSuccess: true,
+			want:        kept(dto.UserSetting{NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &on, ChannelNotifyEnabled: &on, UpstreamModelUpdateNotifyEnabled: true}),
+		},
+		{
+			name: "negative threshold",
+			role: common.RoleCommonUser,
+			body: `{"notify_type":"email","quota_warning_threshold":-1}`,
+			want: stored,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			setting, err := common.Marshal(stored)
+			require.NoError(t, err)
+			user := model.User{Username: "setting-owner", Role: tc.role, Status: common.UserStatusEnabled, AffCode: "setting-owner-aff", Setting: string(setting)}
+			require.NoError(t, db.Create(&user).Error)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPut, "/api/user/setting", strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("id", user.Id)
+			UpdateUserSetting(c)
+
+			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, tc.want, user.GetSetting())
+		})
+	}
+}
+
+// Delegated managers pass the same admin.user.* step-up as administrators on
+// every user change they can reach. The proof is in addition to the hierarchy
+// check, never instead of it.
+func TestDelegatedManagerUserChangesRequireStepUpProof(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, authz.Init(db))
+	managerToken := "step-up-manager-token"
+	manager := model.User{Username: "step-up-manager", Role: common.RoleThirdLevelUser, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1, AccessToken: &managerToken, AffCode: "step-up-manager"}
+	require.NoError(t, db.Create(&manager).Error)
+	setManageUserGroups(t, db, manager.Id, []string{"default"})
+	child := model.User{Username: "step-up-child", Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1, CreatorID: manager.Id, AffCode: "step-up-child"}
+	stranger := model.User{Username: "step-up-stranger", Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "step-up-stranger"}
+	require.NoError(t, db.Create(&child).Error)
+	require.NoError(t, db.Create(&stranger).Error)
+	setManageUserGroups(t, db, child.Id, []string{"default"})
+	setManageUserGroups(t, db, stranger.Id, []string{"default"})
+
+	childPath := fmt.Sprintf("/api/user/%d", child.Id)
+	for _, request := range []struct {
+		name, method, route, path, body string
+		handler                         gin.HandlerFunc
+	}{
+		{"create user manager", http.MethodPost, "/api/user/", "/api/user/", `{"username":"step-up-new","password":"child-password","role":5}`, CreateUser},
+		{"set password", http.MethodPut, "/api/user/", "/api/user/", fmt.Sprintf(`{"id":%d,"username":"step-up-child","password":"replacement-pass"}`, child.Id), UpdateUser},
+		{"disable", http.MethodPost, "/api/user/manage", "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"disable"}`, child.Id), ManageUser},
+		{"promote to user manager", http.MethodPost, "/api/user/manage", "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"promote_manager"}`, child.Id), ManageUser},
+		{"delete through manage", http.MethodPost, "/api/user/manage", "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"delete"}`, child.Id), ManageUser},
+		{"hard delete", http.MethodDelete, "/api/user/:id", childPath, "", DeleteUser},
+	} {
+		response := managerRequestWithoutProof(t, manager, request.method, request.route, request.path, request.body, request.handler)
+		assert.Equal(t, http.StatusForbidden, response.Code, request.name)
+		assert.Contains(t, response.Body.String(), "SECURITY_PROOF_REQUIRED", request.name)
+	}
+	var stored model.User
+	require.NoError(t, db.First(&stored, child.Id).Error)
+	assert.Equal(t, common.UserStatusEnabled, stored.Status)
+	assert.Equal(t, common.RoleCommonUser, stored.Role)
+	var created int64
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "step-up-new").Count(&created).Error)
+	assert.Zero(t, created)
+
+	response := managerRequest(t, manager, http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"disable"}`, child.Id), ManageUser)
+	require.Contains(t, response.Body.String(), `"success":true`)
+	require.NoError(t, db.First(&stored, child.Id).Error)
+	assert.Equal(t, common.UserStatusDisabled, stored.Status)
+
+	response = managerRequest(t, manager, http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"disable"}`, stranger.Id), ManageUser)
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	var storedStranger model.User
+	require.NoError(t, db.First(&storedStranger, stranger.Id).Error)
+	assert.Equal(t, common.UserStatusEnabled, storedStranger.Status)
+}
+
+// Creating any account above a common user (delegated managers, the viewer,
+// administrators) is privileged; a common account needs no admin.user.create
+// proof, so its context is rejected.
+func TestAdminUserCreateProofCoversEveryPrivilegedRole(t *testing.T) {
+	for _, role := range []int{common.RoleUserManager, common.RoleThirdLevelUser, common.RoleViewerUser, common.RoleAdminUser} {
+		_, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopeAdminUserCreate, Context: []byte(fmt.Sprintf(`{"role":%d}`, role))})
+		assert.NoError(t, err, role)
+	}
+	for _, role := range []int{common.RoleGuestUser, common.RoleCommonUser, 2} {
+		_, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopeAdminUserCreate, Context: []byte(fmt.Sprintf(`{"role":%d}`, role))})
+		assert.Error(t, err, role)
+	}
 }
