@@ -2132,13 +2132,15 @@ func TestTaskPluginPlatformMediaContract(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, media, wantError string
 		asset, assetType             string
+		ids                          []string // resolved asset IDs when more than the checked asset
 		user                         int
 	}{
 		{name: "protocol image input", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"first_frame"}]`},
 		{name: "native image input", path: "/routek/api/v3/contents/generations/tasks", user: 41, media: `[{"asset_id":"` + id + `","role":"first_frame"}]`},
 		{name: "owner isolation", path: "/v1/videos", user: 42, media: `[{"asset_id":"` + id + `","role":"first_frame"}]`, wantError: "unavailable or not owned"},
 		{name: "inferred media type", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"reference_video"}]`, wantError: "does not match"},
-		{name: "audio reference input", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + audioID + `","role":"reference_audio"}]`, asset: audioID, assetType: "audio"},
+		{name: "audio reference input", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"reference_image"},{"asset_id":"` + audioID + `","role":"reference_audio"}]`, asset: audioID, assetType: "audio", ids: []string{id, audioID}},
+		{name: "audio-only reference is rejected before submission", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + audioID + `","role":"reference_audio"}]`, wantError: "at least one reference image or video"},
 		{name: "audio role requires an audio asset", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"reference_audio"}]`, wantError: "does not match"},
 		{name: "reject caller type", path: "/v1/videos", user: 41, media: `[{"asset_id":"` + id + `","role":"first_frame","type":"image"}]`, wantError: "only asset_id and role"},
 		{name: "reject URL substitution", path: "/v1/videos", user: 41, media: `[{"url":"https://other.example/image.png","role":"first_frame"}]`, wantError: "requires asset_id and role"},
@@ -2154,7 +2156,11 @@ func TestTaskPluginPlatformMediaContract(t *testing.T) {
 					assetID, assetType = tc.asset, tc.assetType
 				}
 				request := c.MustGet(jsplugin.ContextKeyRouteRequest).(jsplugin.RouteRequestContext)
-				assert.Equal(t, []string{assetID}, c.MustGet(jsplugin.ContextKeyMediaAssetIDs))
+				ids := tc.ids
+				if ids == nil {
+					ids = []string{assetID}
+				}
+				assert.Equal(t, ids, c.MustGet(jsplugin.ContextKeyMediaAssetIDs))
 				asset := request.Assets[assetID].(map[string]any)
 				assert.Equal(t, assetType, asset["type"])
 				assert.Equal(t, "asset_file:"+assetID, asset["fileRef"])

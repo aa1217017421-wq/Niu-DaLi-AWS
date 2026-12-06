@@ -43,7 +43,7 @@ export const meta = {
   key: "routek-seedance",
   name: "Routek Seedance",
   icon: "text:RK",
-  version: "1.3.0",
+  version: "1.3.1",
   author: { name: "Niu Dali" },
   description: { en: "Routek Seedance video generation billed in standard seconds including reference processing", zh: "Routek Seedance 视频生成与含参考处理的标准秒计费" },
   baseUrl: "https://routek.ai",
@@ -256,6 +256,12 @@ function decodeRequest(ctx) {
   }
   const model = ctx.model || req && req.model;
   const requestBody = normalizeRequest(req, ctx.upstreamModel || model, ctx.assets);
+  // Ark accepts audio-only content at creation, then fails the task after the
+  // charge is reserved. Only new submissions get this rule; stored requests
+  // re-normalized for queries and settlement keep their original validation.
+  if (requestBody.content && requestBody.content.some(item => item.type === "audio_url") && !requestBody.content.some(item => item.type === "image_url" || item.type === "video_url")) {
+    throw new Error("reference_audio requires at least one reference image or video");
+  }
   const reference = requestBody.content ? requestBody.content.some(item => item.type !== "text") : ["images", "image_refs", "video_refs", "audio_refs", "reference_audios", "first_image", "first_frame_image"].some(key => requestBody[key]);
   return { kind: "submit", model, action: reference ? "image_to_video" : "text_to_video", requestBody };
 }

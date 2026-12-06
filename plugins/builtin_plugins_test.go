@@ -884,7 +884,7 @@ func TestSeedance88ExtendedInputs(t *testing.T) {
 func TestRoutekSeedanceConvertsPlatformMediaAndPreservesGenerationParameters(t *testing.T) {
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get("routek-seedance")
 	require.True(t, found)
-	assert.Equal(t, "1.3.0", plugin.Meta.Version)
+	assert.Equal(t, "1.3.1", plugin.Meta.Version)
 	assert.Contains(t, plugin.Meta.RequiredCapabilities, jsplugin.CapabilityMediaAssets)
 	const model = "doubao-seedance-2-5"
 	assets := map[string]any{
@@ -907,6 +907,8 @@ func TestRoutekSeedanceConvertsPlatformMediaAndPreservesGenerationParameters(t *
 		{name: "unknown asset", media: []any{map[string]any{"asset_id": "media_other", "role": "reference_image"}}, wantError: "Media asset is unavailable"},
 		{name: "wrong type", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_video"}}, wantError: "requires a video"},
 		{name: "audio role requires an audio asset", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_audio"}}, wantError: "requires an audio"},
+		// The upstream accepts this at creation and fails it later; reject it before any charge.
+		{name: "audio-only reference is rejected before submission", media: []any{map[string]any{"asset_id": "media_audio", "role": "reference_audio"}}, wantError: "at least one reference image or video"},
 		{name: "unknown role", media: []any{map[string]any{"asset_id": "media_image", "role": "thumbnail"}}, wantError: "Unsupported media role"},
 		{name: "ambiguous legacy media", media: []any{map[string]any{"asset_id": "media_image", "role": "reference_image"}}, legacy: true, wantError: "cannot be combined"},
 		{name: "invalid frame combination", media: []any{map[string]any{"asset_id": "media_image", "role": "first_frame"}, map[string]any{"asset_id": "media_video", "role": "reference_video"}}, wantError: "cannot be mixed"},
@@ -976,6 +978,20 @@ func callRoutekSeedanceHook(t *testing.T, plugin *jsplugin.LoadedPlugin, hook st
 	var result map[string]any
 	require.NoError(t, common.Unmarshal(encoded, &result))
 	return result
+}
+
+// Raw Ark content takes the same submission rule as platform media, so an
+// audio-only request is refused before any charge is reserved.
+func TestRoutekSeedanceRejectsAudioOnlyContentAtSubmission(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("routek-seedance")
+	require.True(t, found)
+	const model = "doubao-seedance-2-0-mini"
+	request := map[string]any{"model": model, "prompt": "a host speaks to the camera", "duration": 5, "resolution": "720p",
+		"content": []any{map[string]any{"type": "audio_url", "audio_url": map[string]any{"url": "https://media.example/voice.mp3"}, "role": "reference_audio"}}}
+	_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": model, "body": map[string]any{"kind": "json", "value": request},
+	})
+	require.ErrorContains(t, err, "at least one reference image or video")
 }
 
 func TestRoutekSeedanceBillingSecondsPreserveOutputDuration(t *testing.T) {
